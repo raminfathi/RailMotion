@@ -10,9 +10,10 @@ import (
 
 // EcoOptimizerConfig configures the ATO Eco-Driving coasting optimizer.
 type EcoOptimizerConfig struct {
-	MaxTimeIncreasePct float64 `json:"max_time_increase_pct"` // Max allowed trip time slack (e.g. 6.0%)
-	TimeStepS          float64 `json:"time_step_s"`           // RK4 step for final verification (default 0.5 s)
-	TripsPerYear       int     `json:"trips_per_year"`        // Used for annual fleet projection (default 730)
+	MaxTimeIncreasePct float64                  `json:"max_time_increase_pct"` // Max allowed trip time slack (e.g. 6.0%)
+	TimeStepS          float64                  `json:"time_step_s"`           // RK4 step for final verification (default 0.5 s)
+	TripsPerYear       int                      `json:"trips_per_year"`        // Used for annual fleet projection (default 730)
+	Environment        domain.EnvironmentConfig `json:"environment,omitempty"` // Rail adhesion, weather, headwind
 }
 
 // EcoOptimizationResult compares Flat-Out baseline vs ATO Eco-Driving strategy.
@@ -52,10 +53,11 @@ func OptimizeEcoDriving(
 	flatOut := physics.SimulateTPC(train, route, domain.SimulationConfig{
 		TimeStepS:        optCfg.TimeStepS,
 		SampleEverySteps: 2,
+		Environment:      optCfg.Environment,
 	})
 
 	totalDist := route.TotalLengthM()
-	if totalDist <= 0 {
+	if totalDist <= 0 || flatOut.Summary.Stalled {
 		return EcoOptimizationResult{FlatOut: flatOut, Eco: flatOut}
 	}
 
@@ -98,10 +100,11 @@ func OptimizeEcoDriving(
 				TimeStepS:        searchDt,
 				SampleEverySteps: 4,
 				CoastZones:       candidateZones,
+				Environment:      optCfg.Environment,
 			})
 
 			// Check time slack constraint scaled to remaining legs
-			if res.Summary.TotalTimeS <= maxTotalTime {
+			if !res.Summary.Stalled && res.Summary.TotalTimeS <= maxTotalTime {
 				metric := energyCostMetric(train, res.Summary)
 				if metric < bestMetric {
 					bestMetric = metric
@@ -127,8 +130,9 @@ func OptimizeEcoDriving(
 					TimeStepS:        searchDt,
 					SampleEverySteps: 4,
 					CoastZones:       candidateZones,
+					Environment:      optCfg.Environment,
 				})
-				if res.Summary.TotalTimeS <= maxTotalTime {
+				if !res.Summary.Stalled && res.Summary.TotalTimeS <= maxTotalTime {
 					metric := energyCostMetric(train, res.Summary)
 					if metric < bestMetric {
 						bestMetric = metric
@@ -152,6 +156,7 @@ func OptimizeEcoDriving(
 		TimeStepS:        optCfg.TimeStepS,
 		SampleEverySteps: 2,
 		CoastZones:       coastZones,
+		Environment:      optCfg.Environment,
 	})
 
 	// Guard: if fine dt slightly exceeded time limit, trim coasting slightly
@@ -164,6 +169,7 @@ func OptimizeEcoDriving(
 			TimeStepS:        optCfg.TimeStepS,
 			SampleEverySteps: 2,
 			CoastZones:       coastZones,
+			Environment:      optCfg.Environment,
 		})
 	}
 

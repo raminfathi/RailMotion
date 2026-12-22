@@ -100,3 +100,49 @@ func TotalResistanceKgf(train domain.TrainConsist, vMs, gradePermille, curveRadi
 	c := ComputeResistanceCoeffsMS(train, gradePermille, curveRadiusM)
 	return c.Q0 + c.Q1*vMs + c.Q2*vMs*vMs
 }
+
+// TotalResistanceAdvancedKgf محاسبه نیروی مقاوم پیشرفته با احتساب:
+// 1) شیب و مقاومت قوس انتگرالی در طول قطار (EffectiveTrackState)
+// 2) ضریب تشدید آیرودینامیک تونل روی ترم q2
+// 3) باد روبه‌رو یا موافق (HeadwindKmh)
+func TotalResistanceAdvancedKgf(
+	train domain.TrainConsist,
+	vMs float64,
+	track EffectiveTrackState,
+	env domain.EnvironmentConfig,
+) float64 {
+	if vMs < 0 {
+		vMs = 0
+	}
+
+	p := train.TotalLocoMassTon()
+	q := train.TotalWagonMassTon()
+	m := p + q
+
+	nLTotal := float64(train.NumLocomotives * train.Locomotive.Axles)
+	nWTotal := float64(train.NumWagons * train.Wagon.Axles)
+
+	q0 := p*train.Locomotive.Davis.A +
+		q*train.Wagon.Davis.A +
+		nLTotal*train.Locomotive.Davis.B +
+		nWTotal*train.Wagon.Davis.B +
+		m*(track.GradePermille+track.CurveResistKgfTon)
+
+	q1Ms := KmhPerMs * (p*train.Locomotive.Davis.C + q*train.Wagon.Davis.C)
+
+	daL := train.Locomotive.Davis.D * train.Locomotive.Davis.AreaM2
+	daW := train.Wagon.Davis.D * train.Wagon.Davis.AreaM2
+	q2Ms := KmhPerMsSquared * (float64(train.NumLocomotives)*daL + float64(train.NumWagons)*daW)
+
+	tunnelFactor := track.TunnelAeroFactor
+	if tunnelFactor < 1.0 {
+		tunnelFactor = 1.0
+	}
+
+	vRel := vMs + KmhToMs(env.HeadwindKmh)
+	if vRel < 0 {
+		vRel = 0
+	}
+
+	return q0 + q1Ms*vMs + tunnelFactor*q2Ms*vRel*vRel
+}

@@ -18,9 +18,11 @@ export const TractionResistanceChart: React.FC<Props> = ({ points, balancing, gr
   let maxForce = 10000;
   for (const p of points) {
     if (p.tractive_effort_kgf > maxForce) maxForce = p.tractive_effort_kgf;
+    if ((p.adhesion_limit_kgf ?? 0) > maxForce) maxForce = p.adhesion_limit_kgf ?? 0;
     if (p.resistance_kgf > maxForce) maxForce = p.resistance_kgf;
   }
   maxForce = Math.ceil(maxForce / 5000) * 5000;
+  const hasAdhesionCurve = points.some((p) => (p.adhesion_limit_kgf ?? 0) > 0);
 
   const xOf = (v: number) => pad.left + (v / maxV) * plotW;
   const yOf = (f: number) => pad.top + plotH - (Math.max(0, f) / maxForce) * plotH;
@@ -62,6 +64,16 @@ export const TractionResistanceChart: React.FC<Props> = ({ points, balancing, gr
         })}
 
         <path d={pathOf((p) => p.tractive_effort_kgf)} fill="none" stroke="#22d3ee" strokeWidth="2.4" />
+        {hasAdhesionCurve && (
+          <path
+            d={pathOf((p) => p.adhesion_limit_kgf ?? 0)}
+            fill="none"
+            stroke="#fb7185"
+            strokeWidth="1.5"
+            strokeDasharray="4,3"
+            opacity={0.85}
+          />
+        )}
         <path d={pathOf((p) => p.resistance_kgf)} fill="none" stroke="#f59e0b" strokeWidth="2.2" />
         <path d={pathOf((p) => p.level_resist_kgf)} fill="none" stroke="#64748b" strokeWidth="1.4" strokeDasharray="4,3" />
 
@@ -96,8 +108,11 @@ export const TractionResistanceChart: React.FC<Props> = ({ points, balancing, gr
         })}
       </svg>
 
-      <div className="mt-1 flex justify-center gap-4 text-[11px] text-slate-400">
+      <div className="mt-1 flex flex-wrap justify-center gap-4 text-[11px] text-slate-400">
         <span className="flex items-center gap-1"><i className="h-2 w-3 bg-[#22d3ee]" /> T_E(v)</span>
+        {hasAdhesionCurve && (
+          <span className="flex items-center gap-1"><i className="h-0.5 w-3 border-t-2 border-dashed border-rose-400" /> Adhesion μ(v)</span>
+        )}
         <span className="flex items-center gap-1"><i className="h-2 w-3 bg-[#f59e0b]" /> R_r(v, {gradePermille}‰)</span>
         <span className="flex items-center gap-1"><i className="h-0.5 w-3 border-t border-dashed border-slate-400" /> Level R_r(v, 0‰)</span>
       </div>

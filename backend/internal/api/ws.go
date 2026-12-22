@@ -13,11 +13,13 @@ import (
 
 // CabWSMessage represents incoming WebSocket messages from the frontend cab DMI.
 type CabWSMessage struct {
-	Type       string              `json:"type"` // "init", "input", "reset"
-	Train      *domain.TrainConsist `json:"train,omitempty"`
-	Route      *domain.TrackRoute   `json:"route,omitempty"`
-	CoastZones []domain.CoastZone   `json:"coast_zones,omitempty"`
-	Input      *control.DriverInput `json:"input,omitempty"`
+	Type        string                             `json:"type"` // "init", "input", "reset", "tsr"
+	Train       *domain.TrainConsist               `json:"train,omitempty"`
+	Route       *domain.TrackRoute                 `json:"route,omitempty"`
+	CoastZones  []domain.CoastZone                 `json:"coast_zones,omitempty"`
+	TSRs        []domain.TemporarySpeedRestriction `json:"tsrs,omitempty"`
+	Environment *domain.EnvironmentConfig          `json:"environment,omitempty"`
+	Input       *control.DriverInput               `json:"input,omitempty"`
 }
 
 // RegisterWebSocket configures the live cab driving WebSocket endpoint at /ws/cab.
@@ -36,11 +38,14 @@ func handleLiveCabWS(conn *websocket.Conn) {
 	defer conn.Close()
 
 	presets := domain.DefaultPresets()
+
+	var sessionMu sync.Mutex
 	currentTrain := presets.Trains[0]
 	currentRoute := presets.Routes[0]
 	var currentCoast []domain.CoastZone
-
-	session := control.NewCabSession(currentTrain, currentRoute, currentCoast)
+	var currentEnv domain.EnvironmentConfig
+	currentMode := control.CabModeManual
+	session := control.NewCabSessionWithEnv(currentTrain, currentRoute, currentCoast, currentEnv)
 
 	var writeMu sync.Mutex
 	sendJSON := func(v any) error {
@@ -64,6 +69,7 @@ func handleLiveCabWS(conn *websocket.Conn) {
 				continue
 			}
 
+			sessionMu.Lock()
 			switch msg.Type {
 			case "init":
 				if msg.Train != nil {
@@ -72,18 +78,33 @@ func handleLiveCabWS(conn *websocket.Conn) {
 				if msg.Route != nil {
 					currentRoute = *msg.Route
 				}
+				if msg.Environment != nil {
+					currentEnv = *msg.Environment
+				}
 				currentCoast = msg.CoastZones
-				session = control.NewCabSession(currentTrain, currentRoute, currentCoast)
+				session = control.NewCabSessionWithEnv(currentTrain, currentRoute, currentCoast, currentEnv)
 				if msg.Input != nil {
+					currentMode = msg.Input.Mode
 					session.SetInput(*msg.Input)
 				}
 			case "reset":
-				session = control.NewCabSession(currentTrain, currentRoute, currentCoast)
+				session = control.NewCabSessionWithEnv(currentTrain, currentRoute, currentCoast, currentEnv)
+				if msg.Input != nil {
+					currentMode = msg.Input.Mode
+					session.SetInput(*msg.Input)
+				} else {
+					session.SetInput(control.DriverInput{Mode: currentMode})
+				}
 			case "input":
 				if msg.Input != nil {
+					currentMode = msg.Input.Mode
 					session.SetInput(*msg.Input)
 				}
+			case "tsr":
+				currentRoute.TSRs = msg.TSRs
+				session.UpdateTSRs(msg.TSRs)
 			}
+			sessionMu.Unlock()
 		}
 	}()
 
@@ -96,7 +117,11 @@ func handleLiveCabWS(conn *websocket.Conn) {
 		case <-done:
 			return
 		case <-ticker.C:
-			frame := session.Step(0.25)
+			sessionMu.Lock()
+			activeSession := session
+			sessionMu.Unlock()
+
+			frame := activeSession.Step(0.25)
 			if err := sendJSON(frame); err != nil {
 				return
 			}

@@ -2,8 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   ATPCurvePoint,
   DrivingRegime,
+  PropulsionType,
   StationStop,
   TelemetryPoint,
+  TemporarySpeedRestriction,
+  TrackSegment,
 } from '../types/railmotion';
 
 interface Props {
@@ -11,6 +14,9 @@ interface Props {
   ecoPoints: TelemetryPoint[];
   atpCurves: ATPCurvePoint[];
   stations: StationStop[];
+  segments: TrackSegment[];
+  tsrs?: TemporarySpeedRestriction[];
+  propulsion: PropulsionType;
   totalLengthM: number;
   currentTrainPosM: number;
   currentTrainSpeedKmh: number;
@@ -33,6 +39,9 @@ export const SpeedDistanceChart: React.FC<Props> = ({
   ecoPoints,
   atpCurves,
   stations,
+  segments,
+  tsrs = [],
+  propulsion,
   totalLengthM,
   currentTrainPosM,
   currentTrainSpeedKmh,
@@ -42,10 +51,12 @@ export const SpeedDistanceChart: React.FC<Props> = ({
   const [hoverM, setHoverM] = useState<number | null>(null);
 
   const width = 960;
-  const height = 270;
+  const height = 275;
   const pad = { top: 20, right: 24, bottom: 28, left: 48 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
+
+  const isDiesel = propulsion === 'diesel_electric';
 
   const maxSpeed = useMemo(() => {
     let m = 100;
@@ -57,7 +68,6 @@ export const SpeedDistanceChart: React.FC<Props> = ({
   const xOf = (m: number) => pad.left + (m / Math.max(1, totalLengthM)) * plotW;
   const yOf = (kmh: number) => pad.top + plotH - (kmh / maxSpeed) * plotH;
 
-  // Build polyline path strings for ATP and Flat-Out
   const buildPath = (pts: { x: number; y: number }[]) =>
     pts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
 
@@ -71,6 +81,10 @@ export const SpeedDistanceChart: React.FC<Props> = ({
   );
   const permPath = useMemo(
     () => buildPath(atpCurves.map((c) => ({ x: xOf(c.position_m), y: yOf(c.permitted_kmh) }))),
+    [atpCurves, totalLengthM, maxSpeed]
+  );
+  const indPath = useMemo(
+    () => buildPath(atpCurves.map((c) => ({ x: xOf(c.position_m), y: yOf(c.indication_kmh ?? c.permitted_kmh) }))),
     [atpCurves, totalLengthM, maxSpeed]
   );
   const flatPath = useMemo(
@@ -97,6 +111,22 @@ export const SpeedDistanceChart: React.FC<Props> = ({
       }
     }
     return segs;
+  }, [ecoPoints, totalLengthM, maxSpeed]);
+
+  // Sample wheel-slip markers (decimated for crisp rendering)
+  const slipMarkers = useMemo(() => {
+    const out: { x: number; y: number }[] = [];
+    let lastX = -999;
+    for (const pt of ecoPoints) {
+      if (pt.wheel_slip_active) {
+        const x = xOf(pt.position_m);
+        if (x - lastX >= 6) {
+          out.push({ x, y: yOf(pt.speed_kmh) });
+          lastX = x;
+        }
+      }
+    }
+    return out;
   }, [ecoPoints, totalLengthM, maxSpeed]);
 
   const hoveredPoint = useMemo(() => {
@@ -133,6 +163,11 @@ export const SpeedDistanceChart: React.FC<Props> = ({
           <span className="flex items-center gap-1"><i className="h-2 w-3 rounded-sm bg-[#10b981]" /> Cruise</span>
           <span className="flex items-center gap-1"><i className="h-2 w-3 rounded-sm bg-[#a3e635]" /> Coast (ATO)</span>
           <span className="flex items-center gap-1"><i className="h-2 w-3 rounded-sm bg-[#f59e0b]" /> Brake</span>
+          {slipMarkers.length > 0 && (
+            <span className="flex items-center gap-1 text-rose-400">
+              <i className="h-2 w-2 rounded-full bg-rose-500" /> Wheel-Slip
+            </span>
+          )}
           {showFlatOut && <span className="flex items-center gap-1"><i className="h-0.5 w-3 border-t border-dashed border-slate-400" /> Flat-Out</span>}
           {showATP && <span className="flex items-center gap-1"><i className="h-0.5 w-3 border-t-2 border-red-500" /> EBI / SBI</span>}
         </div>
@@ -144,6 +179,32 @@ export const SpeedDistanceChart: React.FC<Props> = ({
         onMouseMove={handleMouseMove}
         onMouseLeave={() => setHoverM(null)}
       >
+        {/* Tunnel shading */}
+        {segments
+          .filter((sg) => sg.is_tunnel)
+          .map((sg, idx) => (
+            <g key={`tun-${idx}`}>
+              <rect
+                x={xOf(sg.start_m)}
+                y={pad.top}
+                width={Math.max(2, xOf(sg.end_m) - xOf(sg.start_m))}
+                height={plotH}
+                fill="#6366f1"
+                opacity={0.09}
+              />
+              <text
+                x={xOf(0.5 * (sg.start_m + sg.end_m))}
+                y={pad.top + 12}
+                textAnchor="middle"
+                fill="#818cf8"
+                fontSize="9"
+                opacity={0.85}
+              >
+                TUNNEL
+              </text>
+            </g>
+          ))}
+
         {/* Y-Axis grid lines */}
         {[0, 0.25, 0.5, 0.75, 1].map((f) => {
           const v = Math.round(maxSpeed * f);
@@ -171,12 +232,47 @@ export const SpeedDistanceChart: React.FC<Props> = ({
           );
         })}
 
-        {/* ATP / ETCS Curves */}
+        {/* Active TSR shading */}
+        {tsrs
+          .filter((t) => t.active && t.end_m > t.start_m)
+          .map((tsr) => (
+            <g key={`sd-tsr-${tsr.id}`}>
+              <rect
+                x={xOf(tsr.start_m)}
+                y={pad.top}
+                width={Math.max(4, xOf(tsr.end_m) - xOf(tsr.start_m))}
+                height={plotH}
+                fill="#f59e0b"
+                opacity={0.14}
+              />
+              <line
+                x1={xOf(tsr.start_m)}
+                y1={yOf(tsr.speed_limit_kmh)}
+                x2={xOf(tsr.end_m)}
+                y2={yOf(tsr.speed_limit_kmh)}
+                stroke="#f59e0b"
+                strokeWidth="2.2"
+              />
+              <text
+                x={xOf(0.5 * (tsr.start_m + tsr.end_m))}
+                y={Math.max(pad.top + 22, yOf(tsr.speed_limit_kmh) - 6)}
+                textAnchor="middle"
+                fill="#fbbf24"
+                fontSize="9.5"
+                fontWeight="bold"
+              >
+                TSR {tsr.speed_limit_kmh}
+              </text>
+            </g>
+          ))}
+
+        {/* ATP / ETCS Curves (SUBSET-026: EBI, SBI, Permitted, Indication) */}
         {showATP && (
           <>
             <path d={ebiPath} fill="none" stroke="#ef4444" strokeWidth="1.4" strokeDasharray="5,3" opacity={0.85} />
             <path d={sbiPath} fill="none" stroke="#f97316" strokeWidth="1.3" strokeDasharray="3,3" opacity={0.85} />
-            <path d={permPath} fill="none" stroke="#94a3b8" strokeWidth="1.2" opacity={0.7} />
+            <path d={permPath} fill="none" stroke="#94a3b8" strokeWidth="1.2" opacity={0.75} />
+            <path d={indPath} fill="none" stroke="#38bdf8" strokeWidth="1.0" strokeDasharray="2,3" opacity={0.55} />
           </>
         )}
 
@@ -195,6 +291,11 @@ export const SpeedDistanceChart: React.FC<Props> = ({
             strokeWidth="2.6"
             strokeLinecap="round"
           />
+        ))}
+
+        {/* Wheel-Slip dots */}
+        {slipMarkers.map((pt, i) => (
+          <circle key={`slip-${i}`} cx={pt.x} cy={pt.y} r={2.3} fill="#f43f5e" opacity={0.9} />
         ))}
 
         {/* Live animated train marker */}
@@ -219,39 +320,60 @@ export const SpeedDistanceChart: React.FC<Props> = ({
               strokeWidth={1}
             />
             <rect
-              x={Math.min(width - 195, xOf(hoveredPoint.position_m) + 8)}
+              x={Math.min(width - 230, xOf(hoveredPoint.position_m) + 8)}
               y={pad.top + 6}
-              width={185}
-              height={68}
+              width={220}
+              height={84}
               rx={6}
               fill="#070b14"
               stroke="#334155"
-              opacity={0.95}
+              opacity={0.96}
             />
             <text
-              x={Math.min(width - 187, xOf(hoveredPoint.position_m) + 16)}
+              x={Math.min(width - 222, xOf(hoveredPoint.position_m) + 16)}
               y={pad.top + 22}
               fill="#e2e8f0"
               fontSize="10"
               fontWeight="bold"
             >
               {(hoveredPoint.position_m / 1000).toFixed(2)} km | {hoveredPoint.speed_kmh.toFixed(1)} km/h
+              {hoveredPoint.in_tunnel ? ' [TUNNEL]' : ''}
             </text>
             <text
-              x={Math.min(width - 187, xOf(hoveredPoint.position_m) + 16)}
+              x={Math.min(width - 222, xOf(hoveredPoint.position_m) + 16)}
               y={pad.top + 38}
               fill="#94a3b8"
               fontSize="10"
             >
-              Regime: {hoveredPoint.regime} | Grade: {hoveredPoint.grade_permille}‰
+              Regime: {hoveredPoint.regime} | Eff Grade: {hoveredPoint.grade_permille.toFixed(1)}‰
             </text>
             <text
-              x={Math.min(width - 187, xOf(hoveredPoint.position_m) + 16)}
+              x={Math.min(width - 222, xOf(hoveredPoint.position_m) + 16)}
               y={pad.top + 54}
               fill="#22d3ee"
               fontSize="10"
             >
-              TE: {Math.round(hoveredPoint.tractive_effort_kgf)} kgf | Fuel: {hoveredPoint.cum_fuel_liters.toFixed(1)} L
+              TE: {Math.round(hoveredPoint.tractive_effort_kgf)} kgf |{' '}
+              {isDiesel
+                ? `Fuel: ${hoveredPoint.cum_fuel_liters.toFixed(1)} L`
+                : `Net: ${hoveredPoint.cum_energy_kwh.toFixed(1)} kWh`}
+            </text>
+            <text
+              x={Math.min(width - 222, xOf(hoveredPoint.position_m) + 16)}
+              y={pad.top + 70}
+              fill={
+                hoveredPoint.wheel_slip_active
+                  ? '#fb7185'
+                  : (hoveredPoint.brake_temp_c ?? 20) >= 350
+                    ? '#f59e0b'
+                    : '#94a3b8'
+              }
+              fontSize="10"
+            >
+              Brake Temp: {(hoveredPoint.brake_temp_c ?? 20).toFixed(0)}°C
+              {hoveredPoint.wheel_slip_active
+                ? ' | WHEEL-SLIP ACTIVE'
+                : ` | DynBrk: ${Math.round(hoveredPoint.dynamic_brake_kgf ?? 0)} kgf`}
             </text>
           </g>
         )}

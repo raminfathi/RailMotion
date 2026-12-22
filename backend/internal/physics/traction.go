@@ -167,6 +167,15 @@ func solvePositiveCubicRoot(a, b, c, d float64) float64 {
 // ComputeRulingGradeLoad محاسبه حداکثر وزن قابل راه‌اندازی Q_max از توقف و در کشش مداوم (اسلاید ۱۶)
 // Q_max = (Psi_K * sum(pi_i) - P*(W_L + W_i,max + W_s)) / (W_0 + W_i,max + W_s)
 func ComputeRulingGradeLoad(train domain.TrainConsist, rulingGradePermille, curveRadiusM, startingResistWs float64) domain.RulingGradeResult {
+	return ComputeRulingGradeLoadAdvanced(train, rulingGradePermille, curveRadiusM, startingResistWs, domain.EnvironmentConfig{})
+}
+
+// ComputeRulingGradeLoadAdvanced محاسبه حداکثر وزن قابل راه‌اندازی با لحاظ شرایط جوی و چسبندگی موثر
+func ComputeRulingGradeLoadAdvanced(
+	train domain.TrainConsist,
+	rulingGradePermille, curveRadiusM, startingResistWs float64,
+	env domain.EnvironmentConfig,
+) domain.RulingGradeResult {
 	if startingResistWs <= 0 {
 		startingResistWs = 9.0 // مقدار استاندارد بین 8 تا 10 kgf/ton
 	}
@@ -190,7 +199,8 @@ func ComputeRulingGradeLoad(train domain.TrainConsist, rulingGradePermille, curv
 		poweredRatio = float64(loco.PoweredAxles) / float64(loco.Axles)
 	}
 	adhesiveWeightKg := p * 1000.0 * poweredRatio
-	adhesionForceKgf := loco.AdhesionCoeffStart * adhesiveWeightKg
+	psiEffective := EffectiveAdhesionCoeff(loco, 0, env)
+	adhesionForceKgf := psiEffective * adhesiveWeightKg
 
 	// حداکثر وزن واگن قابل راه‌اندازی از توقف روی فراز حاکم
 	denomStart := w0 + wIMax + startingResistWs
@@ -199,8 +209,11 @@ func ComputeRulingGradeLoad(train domain.TrainConsist, rulingGradePermille, curv
 		qMaxStart = (adhesionForceKgf - p*(wL+wIMax+startingResistWs)) / denomStart
 	}
 
-	// حداکثر وزن واگن در کشش مداوم لکوموتیو (F_K)
+	// حداکثر وزن واگن در کشش مداوم لکوموتیو (F_K) با سقف چسبندگی جوی
 	fkTotal := loco.ContinuousTEKgf * float64(train.NumLocomotives)
+	if adhesionForceKgf < fkTotal {
+		fkTotal = adhesionForceKgf
+	}
 	denomCont := w0 + wIMax
 	qMaxCont := 0.0
 	if denomCont > 0 {
@@ -221,4 +234,92 @@ func ComputeRulingGradeLoad(train domain.TrainConsist, rulingGradePermille, curv
 		PassesStartTest:       qCurrent <= qMaxStart,
 		PassesContinuousTest:  qCurrent <= qMaxCont,
 	}
+}
+
+// SolveBalancingSpeedAdvanced محاسبه سرعت تعادل با لحاظ شرایط جوی، Curtius-Kniffler، تونل و باد روبه‌رو
+func SolveBalancingSpeedAdvanced(
+	train domain.TrainConsist,
+	gradePermille, curveRadiusM float64,
+	isTunnel bool,
+	env domain.EnvironmentConfig,
+) domain.BalancingSpeedResult {
+	if !env.UseCurtiusKniffler &&
+		env.EffectiveRailCondition() == domain.RailDry &&
+		env.HeadwindKmh == 0 &&
+		!isTunnel {
+		return SolveBalancingSpeed(train, gradePermille, curveRadiusM)
+	}
+
+	coeffs := ComputeResistanceCoeffsKmh(train, gradePermille, curveRadiusM)
+	kt := ComputeKT(train)
+	vCon := TransitionSpeedKmh(train)
+
+	tFactor := 1.0
+	if isTunnel {
+		tFactor = DefaultTunnelAeroFactor
+	}
+	track := EffectiveTrackState{
+		GradePermille:         gradePermille,
+		CurveResistKgfTon:     CurveSpecificResistance(curveRadiusM),
+		EffectiveCurveRadiusM: curveRadiusM,
+		TunnelAeroFactor:      tFactor,
+		InTunnel:              isTunnel,
+	}
+
+	res := domain.BalancingSpeedResult{
+		TransitionSpeedKmh: vCon,
+		KT:                 kt,
+		Q0:                 coeffs.Q0,
+		Q1Kmh:              coeffs.Q1,
+		Q2Kmh:              coeffs.Q2 * tFactor,
+	}
+
+	netForceAtKmh := func(vKmh float64) (float64, bool) {
+		vMs := KmhToMs(vKmh)
+		te, _, slip := TractiveEffortAdvancedKgf(train, vMs, 1.0, env)
+		rr := TotalResistanceAdvancedKgf(train, vMs, track, env)
+		return te - rr, slip
+	}
+
+	f0, _ := netForceAtKmh(0.0)
+	if f0 < 0 {
+		res.CanClimb = false
+		res.BalancingSpeedKmh = 0
+		res.RegimeAtBalance = "stalled"
+		return res
+	}
+
+	lo := 0.0
+	hi := 100.0
+	for hi < 2000.0 {
+		fHi, _ := netForceAtKmh(hi)
+		if fHi <= 0 {
+			break
+		}
+		hi *= 1.5
+	}
+
+	for i := 0; i < 64; i++ {
+		mid := 0.5 * (lo + hi)
+		fMid, _ := netForceAtKmh(mid)
+		if fMid > 0 {
+			lo = mid
+		} else {
+			hi = mid
+		}
+		if hi-lo < 1e-6 {
+			break
+		}
+	}
+
+	vBal := 0.5 * (lo + hi)
+	_, slipAtBal := netForceAtKmh(vBal)
+	res.CanClimb = true
+	res.BalancingSpeedKmh = vBal
+	if slipAtBal || vBal <= vCon {
+		res.RegimeAtBalance = "adhesion_limited"
+	} else {
+		res.RegimeAtBalance = "constant_power"
+	}
+	return res
 }

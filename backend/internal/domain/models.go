@@ -46,20 +46,58 @@ type ElectricEnergyProfile struct {
 	CO2KgPerKWh        float64 `json:"co2_kg_per_kwh"`      // شدت کربن شبکه برق (مثلاً 0.45 kg/kWh)
 }
 
+// RailCondition وضعیت ریل و شرایط جوی برای محاسبه ضریب چسبندگی
+type RailCondition string
+
+const (
+	RailDry         RailCondition = "dry"          // ریل خشک (ضریب 1.00)
+	RailWet         RailCondition = "wet"          // ریل خیس / بارانی (ضریب 0.72)
+	RailLowAdhesion RailCondition = "low_adhesion" // برف / برگ‌ریزان / چسبندگی پایین (ضریب 0.45)
+)
+
+// EnvironmentConfig شرایط محیطی و جوی اجرای شبیه‌سازی
+type EnvironmentConfig struct {
+	RailCondition      RailCondition `json:"rail_condition,omitempty"`       // dry | wet | low_adhesion
+	UseCurtiusKniffler bool          `json:"use_curtius_kniffler,omitempty"` // فعال‌سازی فرمول Curtius-Kniffler
+	HeadwindKmh        float64       `json:"headwind_kmh,omitempty"`         // سرعت باد روبه‌رو (+ روبه‌رو، - موافق) بر حسب km/h
+	AmbientTempC       float64       `json:"ambient_temp_c,omitempty"`       // دمای محیط برای مدل حرارتی ترمز (پیش‌فرض 20°C)
+}
+
+// EffectiveRailCondition مقدار نرمال‌شده وضعیت ریل را برمی‌گرداند
+func (e EnvironmentConfig) EffectiveRailCondition() RailCondition {
+	switch e.RailCondition {
+	case RailWet, RailLowAdhesion, RailDry:
+		return e.RailCondition
+	default:
+		return RailDry
+	}
+}
+
+// EffectiveAmbientTempC دمای محیط موثر را برمی‌گرداند
+func (e EnvironmentConfig) EffectiveAmbientTempC() float64 {
+	if e.AmbientTempC == 0 {
+		return 20.0
+	}
+	return e.AmbientTempC
+}
+
 // LocomotiveSpec مشخصات فنی هر دستگاه لکوموتیو (یا واحد موتوردار)
 type LocomotiveSpec struct {
 	ID                 string                 `json:"id"`
 	Name               string                 `json:"name"`
 	Propulsion         PropulsionType         `json:"propulsion"`
-	MassTon            float64                `json:"mass_ton"`             // وزن هر لکوموتیو (ton)
-	Axles              int                    `json:"axles"`                // تعداد محور (n_L)
-	PoweredAxles       int                    `json:"powered_axles"`        // تعداد محور محرک
-	EnginePowerHP      float64                `json:"engine_power_hp"`      // توان موتور N_e (اسب بخار)
-	TransmissionEff    float64                `json:"transmission_eff"`     // راندمان انتقال قدرت eta
-	MaxStartingTEKgf   float64                `json:"max_starting_te_kgf"`  // نیروی کشش چسبندگی T_con (kgf)
-	ContinuousTEKgf    float64                `json:"continuous_te_kgf"`    // نیروی کشش مداوم F_K (kgf)
-	MaxSpeedKmh        float64                `json:"max_speed_kmh"`        // حداکثر سرعت مجاز لکوموتیو (km/h)
-	AdhesionCoeffStart float64                `json:"adhesion_coeff_start"` // ضریب چسبندگی راه‌اندازی Psi_K
+	MassTon            float64                `json:"mass_ton"`                       // وزن هر لکوموتیو (ton)
+	LengthM            float64                `json:"length_m,omitempty"`             // طول هر لکوموتیو (m)
+	Axles              int                    `json:"axles"`                          // تعداد محور (n_L)
+	PoweredAxles       int                    `json:"powered_axles"`                  // تعداد محور محرک
+	EnginePowerHP      float64                `json:"engine_power_hp"`                // توان موتور N_e (اسب بخار)
+	TransmissionEff    float64                `json:"transmission_eff"`               // راندمان انتقال قدرت eta
+	MaxStartingTEKgf   float64                `json:"max_starting_te_kgf"`            // نیروی کشش چسبندگی T_con (kgf)
+	ContinuousTEKgf    float64                `json:"continuous_te_kgf"`              // نیروی کشش مداوم F_K (kgf)
+	MaxDynamicBrakeKgf float64                `json:"max_dynamic_brake_kgf,omitempty"` // حداکثر نیروی ترمز دینامیکی (kgf)
+	MaxDynamicBrakeKW  float64                `json:"max_dynamic_brake_kw,omitempty"`  // سقف توان ترمز دینامیکی/رئوستاتیک (kW)
+	MaxSpeedKmh        float64                `json:"max_speed_kmh"`                  // حداکثر سرعت مجاز لکوموتیو (km/h)
+	AdhesionCoeffStart float64                `json:"adhesion_coeff_start"`           // ضریب چسبندگی راه‌اندازی Psi_K
 	Davis              DavisCoeffs            `json:"davis"`
 	DieselProfile      *DieselFuelProfile     `json:"diesel_profile,omitempty"`
 	ElectricProfile    *ElectricEnergyProfile `json:"electric_profile,omitempty"`
@@ -70,8 +108,9 @@ type WagonSpec struct {
 	ID       string          `json:"id"`
 	Name     string          `json:"name"`
 	Category VehicleCategory `json:"category"`
-	MassTon  float64         `json:"mass_ton"` // وزن هر واگن با بار (ton)
-	Axles    int             `json:"axles"`    // تعداد محور (n_w)
+	MassTon  float64         `json:"mass_ton"`           // وزن هر واگن با بار (ton)
+	LengthM  float64         `json:"length_m,omitempty"` // طول هر واگن (m)
+	Axles    int             `json:"axles"`              // تعداد محور (n_w)
 	Davis    DavisCoeffs     `json:"davis"`
 }
 
@@ -107,13 +146,29 @@ func (t TrainConsist) EffectiveMassKg() float64 {
 	return 1000.0 * t.TotalMassTon() * (1.0 + t.RotatingMassGamma)
 }
 
+// TotalLengthM طول کل ترکیب قطار بر حسب متر (0 در حالت جرم نقطه‌ای)
+func (t TrainConsist) TotalLengthM() float64 {
+	return float64(t.NumLocomotives)*t.Locomotive.LengthM + float64(t.NumWagons)*t.Wagon.LengthM
+}
+
+// TotalAxles تعداد کل محورهای قطار (برای مدل حرارتی ترمز)
+func (t TrainConsist) TotalAxles() int {
+	axles := t.NumLocomotives*t.Locomotive.Axles + t.NumWagons*t.Wagon.Axles
+	if axles <= 0 {
+		return 4
+	}
+	return axles
+}
+
 // TrackSegment یک قطعه از پروفیل مسیر
 type TrackSegment struct {
-	StartM        float64 `json:"start_m"`         // شروع قطعه (متر)
-	EndM          float64 `json:"end_m"`           // پایان قطعه (متر)
-	GradePermille float64 `json:"grade_permille"`  // شیب i (در هزار: + فراز، - نشیب)
-	CurveRadiusM  float64 `json:"curve_radius_m"`  // شعاع قوس R (متر؛ 0 یا منفی = مسیر مستقیم)
-	SpeedLimitKmh float64 `json:"speed_limit_kmh"` // سرعت مجاز خط (km/h)
+	StartM        float64 `json:"start_m"`                 // شروع قطعه (متر)
+	EndM          float64 `json:"end_m"`                   // پایان قطعه (متر)
+	GradePermille float64 `json:"grade_permille"`          // شیب i (در هزار: + فراز، - نشیب)
+	CurveRadiusM  float64 `json:"curve_radius_m"`          // شعاع قوس R (متر؛ 0 یا منفی = مسیر مستقیم)
+	SpeedLimitKmh float64 `json:"speed_limit_kmh"`         // سرعت مجاز خط (km/h)
+	IsTunnel      bool    `json:"is_tunnel,omitempty"`     // آیا این قطعه داخل تونل است
+	TunnelFactor  float64 `json:"tunnel_factor,omitempty"` // ضریب تشدید آیرودینامیک تونل روی q2 (پیش‌فرض 1.8)
 }
 
 // StationStop ایستگاه توقف در مسیر
@@ -123,12 +178,23 @@ type StationStop struct {
 	DwellTimeS float64 `json:"dwell_time_s"` // مدت توقف ایستگاهی (ثانیه)
 }
 
+// TemporarySpeedRestriction محدودیت سرعت موقت روی خط (مثلاً به دلیل تعمیرات روسازی)
+type TemporarySpeedRestriction struct {
+	ID            string  `json:"id"`
+	StartM        float64 `json:"start_m"`
+	EndM          float64 `json:"end_m"`
+	SpeedLimitKmh float64 `json:"speed_limit_kmh"`
+	Reason        string  `json:"reason,omitempty"`
+	Active        bool    `json:"active"`
+}
+
 // TrackRoute پروفیل کامل مسیر
 type TrackRoute struct {
-	ID       string         `json:"id"`
-	Name     string         `json:"name"`
-	Segments []TrackSegment `json:"segments"`
-	Stations []StationStop  `json:"stations"`
+	ID       string                        `json:"id"`
+	Name     string                        `json:"name"`
+	Segments []TrackSegment                `json:"segments"`
+	Stations []StationStop                 `json:"stations"`
+	TSRs     []TemporarySpeedRestriction   `json:"tsrs,omitempty"`
 }
 
 // TotalLengthM طول کل مسیر (متر)
@@ -162,10 +228,11 @@ type CoastZone struct {
 
 // SimulationConfig تنظیمات اجرای شبیه‌سازی
 type SimulationConfig struct {
-	TimeStepS         float64     `json:"time_step_s"`        // گام زمانی RK4 (پیش‌فرض 0.5 ثانیه)
-	SampleEverySteps  int         `json:"sample_every_steps"` // ذخیره هر چند گام برای خروجی سبک‌تر
-	CoastZones        []CoastZone `json:"coast_zones"`        // نواحی سیر آزاد (برای Eco-Driving)
-	UseEmergencyBrake bool        `json:"use_emergency_brake"`
+	TimeStepS         float64           `json:"time_step_s"`           // گام زمانی RK4 (پیش‌فرض 0.5 ثانیه)
+	SampleEverySteps  int               `json:"sample_every_steps"`    // ذخیره هر چند گام برای خروجی سبک‌تر
+	CoastZones        []CoastZone       `json:"coast_zones"`           // نواحی سیر آزاد (برای Eco-Driving)
+	UseEmergencyBrake bool              `json:"use_emergency_brake"`   // استفاده از ترمز اضطراری
+	Environment       EnvironmentConfig `json:"environment,omitempty"` // شرایط جوی، چسبندگی، باد و دمای محیط
 }
 
 // TelemetryPoint نقطه خروجی سری زمانی/مکانی شبیه‌سازی
@@ -178,9 +245,16 @@ type TelemetryPoint struct {
 	AccelMS2          float64       `json:"accel_ms2"`
 	GradePermille     float64       `json:"grade_permille"`
 	CurveRadiusM      float64       `json:"curve_radius_m"`
+	InTunnel          bool          `json:"in_tunnel,omitempty"`
 	TractiveEffortKgf float64       `json:"tractive_effort_kgf"`
+	AdhesionLimitKgf  float64       `json:"adhesion_limit_kgf,omitempty"`
+	WheelSlipActive   bool          `json:"wheel_slip_active,omitempty"`
 	ResistanceKgf     float64       `json:"resistance_kgf"`
 	BrakingForceKgf   float64       `json:"braking_force_kgf"`
+	DynamicBrakeKgf   float64       `json:"dynamic_brake_kgf,omitempty"`
+	PneumaticBrakeKgf float64       `json:"pneumatic_brake_kgf,omitempty"`
+	BrakeTempC        float64       `json:"brake_temp_c,omitempty"`
+	CumBrakeHeatMJ    float64       `json:"cum_brake_heat_mj,omitempty"`
 	Regime            DrivingRegime `json:"regime"`
 	PowerWheelKW      float64       `json:"power_wheel_kw"`
 	FuelRateLPH       float64       `json:"fuel_rate_lph"`   // نرخ لحظه‌ای مصرف سوخت (L/h)
@@ -189,19 +263,30 @@ type TelemetryPoint struct {
 	CumRegenKWh       float64       `json:"cum_regen_kwh"`   // انرژی بازیابی‌شده ترمز احیایی (kWh)
 }
 
-// SimulationSummary شاخص‌های کلان عملکرد، سوخت و انرژی سفر
+// SimulationSummary شاخص‌های کلان عملکرد، سوخت، انرژی و ایمنی سفر
 type SimulationSummary struct {
-	TotalTimeS          float64 `json:"total_time_s"`
-	TotalDistanceM      float64 `json:"total_distance_m"`
-	MaxSpeedReachedKmh  float64 `json:"max_speed_reached_kmh"`
-	AvgSpeedKmh         float64 `json:"avg_speed_kmh"`
-	TotalFuelLiters     float64 `json:"total_fuel_liters"`
-	FuelPer1000GTKM     float64 `json:"fuel_per_1000_gtkm"` // شاخص صنعتی L / 1000 GTKM
-	NetEnergyKWh        float64 `json:"net_energy_kwh"`
-	ConsumedEnergyKWh   float64 `json:"consumed_energy_kwh"`
-	RegenRecoveredKWh   float64 `json:"regen_recovered_kwh"`
-	CO2EmissionsKg      float64 `json:"co2_emissions_kg"`
-	CoastingDistancePct float64 `json:"coasting_distance_pct"`
+	TotalTimeS           float64 `json:"total_time_s"`
+	TotalDistanceM       float64 `json:"total_distance_m"`
+	MaxSpeedReachedKmh   float64 `json:"max_speed_reached_kmh"`
+	AvgSpeedKmh          float64 `json:"avg_speed_kmh"`
+	TotalFuelLiters      float64 `json:"total_fuel_liters"`
+	FuelPer1000GTKM      float64 `json:"fuel_per_1000_gtkm"` // شاخص صنعتی L / 1000 GTKM
+	NetEnergyKWh         float64 `json:"net_energy_kwh"`
+	ConsumedEnergyKWh    float64 `json:"consumed_energy_kwh"`
+	RegenRecoveredKWh    float64 `json:"regen_recovered_kwh"`
+	CO2EmissionsKg       float64 `json:"co2_emissions_kg"`
+	CoastingDistancePct  float64 `json:"coasting_distance_pct"`
+	TrainLengthM         float64 `json:"train_length_m,omitempty"`
+	TotalBrakeHeatMJ     float64 `json:"total_brake_heat_mj,omitempty"`
+	DynamicBrakeEnergyMJ float64 `json:"dynamic_brake_energy_mj,omitempty"`
+	DynamicBrakeSharePct float64 `json:"dynamic_brake_share_pct,omitempty"`
+	MaxBrakeTempC        float64 `json:"max_brake_temp_c,omitempty"`
+	BrakeThermalWarning  bool    `json:"brake_thermal_warning,omitempty"`
+	WheelSlipEvents      int     `json:"wheel_slip_events,omitempty"`
+	WheelSlipDistanceM   float64 `json:"wheel_slip_distance_m,omitempty"`
+	Stalled              bool    `json:"stalled,omitempty"`
+	StallPositionM       float64 `json:"stall_position_m,omitempty"`
+	StallReason          string  `json:"stall_reason,omitempty"`
 }
 
 // SimulationResult نتیجه کامل شبیه‌سازی TPC

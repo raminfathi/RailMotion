@@ -164,3 +164,165 @@ func TestFlatOutVsEcoCoastingSavesFuel(t *testing.T) {
 		t.Fatalf("expected significant coasting percentage, got %.2f%%", eco.Summary.CoastingDistancePct)
 	}
 }
+
+func TestDistributedTrainLengthGradeAndTailSpeedRelease(t *testing.T) {
+	route := domain.TrackRoute{
+		ID:   "grad-transition",
+		Name: "Grade & Speed Transition",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 2000, GradePermille: 0, CurveRadiusM: 0, SpeedLimitKmh: 65},
+			{StartM: 2000, EndM: 5000, GradePermille: 20, CurveRadiusM: 400, SpeedLimitKmh: 120, IsTunnel: true, TunnelFactor: 1.8},
+		},
+	}
+
+	// 600m train halfway across the 2000m boundary: tail=1700m (in seg0), head=2300m (in seg1)
+	eff := EffectiveTrackProfile(route, 2300.0, 600.0)
+	if math.Abs(eff.GradePermille-10.0) > 1e-6 {
+		t.Fatalf("expected integrated effective grade 10.0 permille, got %.4f", eff.GradePermille)
+	}
+	expectedCurveW := 0.5 * (700.0 / 400.0)
+	if math.Abs(eff.CurveResistKgfTon-expectedCurveW) > 1e-6 {
+		t.Fatalf("expected integrated curve resistance %.4f, got %.4f", expectedCurveW, eff.CurveResistKgfTon)
+	}
+	// Tail is still in 65 km/h segment -> Tail-End Speed Release must keep limit at 65 km/h
+	if eff.SpeedLimitKmh != 65.0 {
+		t.Fatalf("expected tail-restricted speed limit 65 km/h, got %.1f", eff.SpeedLimitKmh)
+	}
+	if math.Abs(eff.TunnelFraction-0.5) > 1e-6 || !eff.InTunnel {
+		t.Fatalf("expected 50%% tunnel overlap, got frac=%.3f inTunnel=%v", eff.TunnelFraction, eff.InTunnel)
+	}
+
+	// Once tail clears 2000m (head=2650m, tail=2050m), speed limit releases to 120 km/h
+	effCleared := EffectiveTrackProfile(route, 2650.0, 600.0)
+	if effCleared.SpeedLimitKmh != 120.0 {
+		t.Fatalf("expected speed limit to release to 120 km/h after tail clears, got %.1f", effCleared.SpeedLimitKmh)
+	}
+	if math.Abs(effCleared.GradePermille-20.0) > 1e-6 {
+		t.Fatalf("expected full 20.0 permille grade after entering segment 1, got %.4f", effCleared.GradePermille)
+	}
+}
+
+func TestCurtiusKnifflerAndWeatherAdhesionWheelSlip(t *testing.T) {
+	// Verify Curtius-Kniffler formula decreases monotonically with speed
+	mu0 := CurtiusKnifflerMu(0)
+	mu80 := CurtiusKnifflerMu(80)
+	if math.Abs(mu0-(7.5/44.0+0.161)) > 1e-9 || mu80 >= mu0 {
+		t.Fatalf("unexpected Curtius-Kniffler values: mu(0)=%.5f, mu(80)=%.5f", mu0, mu80)
+	}
+
+	presets := domain.DefaultPresets()
+	train := presets.Trains[0] // ER24PC + 10 coaches
+
+	dryEnv := domain.EnvironmentConfig{RailCondition: domain.RailDry, UseCurtiusKniffler: true}
+	lowEnv := domain.EnvironmentConfig{RailCondition: domain.RailLowAdhesion, UseCurtiusKniffler: true}
+
+	qDry := ComputeRulingGradeLoadAdvanced(train, 18.0, 500.0, 9.0, dryEnv)
+	qLow := ComputeRulingGradeLoadAdvanced(train, 18.0, 500.0, 9.0, lowEnv)
+	if qLow.MaxStartableMassTon >= qDry.MaxStartableMassTon*0.6 {
+		t.Fatalf("expected severe Q_max reduction under low adhesion: dry=%.1ft, low=%.1ft",
+			qDry.MaxStartableMassTon, qLow.MaxStartableMassTon)
+	}
+
+	// Accelerating under low adhesion should trigger wheel-slip clamping
+	route := domain.TrackRoute{
+		ID:   "slip-test",
+		Name: "Slip Test",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 6000, GradePermille: 8.0, CurveRadiusM: 0, SpeedLimitKmh: 120},
+		},
+	}
+	resLow := SimulateTPC(train, route, domain.SimulationConfig{TimeStepS: 0.5, Environment: lowEnv})
+	if resLow.Summary.WheelSlipEvents == 0 {
+		t.Fatalf("expected wheel-slip events under low adhesion acceleration, got 0")
+	}
+}
+
+func TestTunnelAndHeadwindResistance(t *testing.T) {
+	train := makeSamplePassengerTrain()
+	vMs := KmhToMs(140.0)
+
+	openTrack := EffectiveTrackState{GradePermille: 0, TunnelAeroFactor: 1.0}
+	tunnelTrack := EffectiveTrackState{GradePermille: 0, TunnelAeroFactor: 1.85, InTunnel: true}
+	calm := domain.EnvironmentConfig{RailCondition: domain.RailDry}
+	windy := domain.EnvironmentConfig{RailCondition: domain.RailDry, HeadwindKmh: 40.0}
+
+	rOpenCalm := TotalResistanceAdvancedKgf(train, vMs, openTrack, calm)
+	rTunnelCalm := TotalResistanceAdvancedKgf(train, vMs, tunnelTrack, calm)
+	rOpenWindy := TotalResistanceAdvancedKgf(train, vMs, openTrack, windy)
+
+	if rTunnelCalm <= rOpenCalm*1.15 {
+		t.Fatalf("expected tunnel to significantly raise aero resistance: open=%.1f, tunnel=%.1f", rOpenCalm, rTunnelCalm)
+	}
+	if rOpenWindy <= rOpenCalm*1.10 {
+		t.Fatalf("expected 40 km/h headwind to raise resistance: calm=%.1f, windy=%.1f", rOpenCalm, rOpenWindy)
+	}
+}
+
+func TestDownhillDynamicBrakeAndThermalLoad(t *testing.T) {
+	presets := domain.DefaultPresets()
+	freight := presets.Trains[2] // 2x GT26CW + 36 freight wagons
+	freight.NumWagons = 20       // Realistic mountain consist (~1840 t)
+
+	descent := domain.TrackRoute{
+		ID:   "alborz-descent",
+		Name: "Steep Descent -22 permille",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 18000, GradePermille: -22.0, CurveRadiusM: 350, SpeedLimitKmh: 70},
+		},
+	}
+
+	withDyn := SimulateTPC(freight, descent, domain.SimulationConfig{TimeStepS: 0.5})
+	if withDyn.Summary.DynamicBrakeSharePct < 40.0 {
+		t.Fatalf("expected dynamic brake to carry significant share on -22 permille descent, got %.1f%%",
+			withDyn.Summary.DynamicBrakeSharePct)
+	}
+
+	// Disable dynamic brake -> pneumatic brakes must absorb all downhill energy and run much hotter
+	noDynTrain := freight
+	noDynTrain.Locomotive.MaxDynamicBrakeKgf = 0
+	noDynTrain.Locomotive.MaxDynamicBrakeKW = 0
+	withoutDyn := SimulateTPC(noDynTrain, descent, domain.SimulationConfig{TimeStepS: 0.5})
+
+	if withoutDyn.Summary.MaxBrakeTempC <= withDyn.Summary.MaxBrakeTempC+80.0 {
+		t.Fatalf("expected significantly higher brake temperature without dynamic braking: withDyn=%.1fC, noDyn=%.1fC",
+			withDyn.Summary.MaxBrakeTempC, withoutDyn.Summary.MaxBrakeTempC)
+	}
+	if !withoutDyn.Summary.BrakeThermalWarning {
+		t.Fatalf("expected brake thermal warning when descending -22 permille without dynamic braking (maxTemp=%.1fC)",
+			withoutDyn.Summary.MaxBrakeTempC)
+	}
+}
+
+func TestStallDetectionOnSteepGrade(t *testing.T) {
+	presets := domain.DefaultPresets()
+	heavyFreight := presets.Trains[2] // 2x GT26CW + 36 wagons = 3,120t (overloaded for +28‰ Alborz)
+	alborz := presets.Routes[1]
+
+	res := SimulateTPC(heavyFreight, alborz, domain.SimulationConfig{TimeStepS: 0.5})
+	if !res.Summary.Stalled {
+		t.Fatalf("expected overloaded 3,120t freight consist to stall on +28 permille Alborz line")
+	}
+	if res.Summary.StallPositionM < 7500 || res.Summary.StallPositionM > 14000 {
+		t.Fatalf("unexpected stall position on Alborz climb: %.1f m", res.Summary.StallPositionM)
+	}
+	if res.Summary.TotalTimeS > 1500 {
+		t.Fatalf("stall should abort cleanly instead of looping; got TotalTimeS=%.1f", res.Summary.TotalTimeS)
+	}
+}
+
+func TestMultiStationStopNoOvershootOrBackwardTeleport(t *testing.T) {
+	presets := domain.DefaultPresets()
+	emu := presets.Trains[3]
+	metro := presets.Routes[2]
+
+	res := SimulateTPC(emu, metro, domain.SimulationConfig{TimeStepS: 0.5})
+	if res.Summary.Stalled {
+		t.Fatalf("EMU should not stall on urban metro corridor: %s", res.Summary.StallReason)
+	}
+	for i := 1; i < len(res.Points); i++ {
+		if res.Points[i].PositionM < res.Points[i-1].PositionM-1e-6 {
+			t.Fatalf("backward position teleport detected at idx %d: %.2fm -> %.2fm",
+				i, res.Points[i-1].PositionM, res.Points[i].PositionM)
+		}
+	}
+}

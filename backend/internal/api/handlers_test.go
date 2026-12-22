@@ -117,4 +117,62 @@ func TestAnalyzeEndpoint(t *testing.T) {
 	if !out.BalancingSpeed.CanClimb || len(out.ForceSpeedCurves) != 41 {
 		t.Fatalf("unexpected analyze output: canClimb=%v points=%d", out.BalancingSpeed.CanClimb, len(out.ForceSpeedCurves))
 	}
+
+	// Verify weather/Curtius-Kniffler lowers adhesion limit and Q_max on /api/analyze
+	lowPayload, _ := json.Marshal(AnalyzeRequest{
+		Train:               presets.Trains[2],
+		GradePermille:       15.0,
+		CurveRadiusM:        500.0,
+		IsTunnel:            true,
+		RulingGradePermille: 28.0,
+		RulingCurveRadiusM:  300.0,
+		StartingResistWs:    9.0,
+		Environment: domain.EnvironmentConfig{
+			RailCondition:      domain.RailLowAdhesion,
+			UseCurtiusKniffler: true,
+			HeadwindKmh:        30.0,
+		},
+	})
+	reqLow := httptest.NewRequest(http.MethodPost, "/api/analyze", bytes.NewReader(lowPayload))
+	reqLow.Header.Set("Content-Type", "application/json")
+	respLow, err := app.Test(reqLow, -1)
+	if err != nil || respLow.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on low-adhesion /api/analyze, got err=%v status=%d", err, respLow.StatusCode)
+	}
+	var outLow AnalyzeResponse
+	if err := json.NewDecoder(respLow.Body).Decode(&outLow); err != nil {
+		t.Fatalf("failed to decode low-adhesion analyze response: %v", err)
+	}
+	if outLow.RulingGrade.MaxStartableMassTon >= out.RulingGrade.MaxStartableMassTon {
+		t.Fatalf("expected low adhesion to reduce Q_max: dry=%.1ft, low=%.1ft",
+			out.RulingGrade.MaxStartableMassTon, outLow.RulingGrade.MaxStartableMassTon)
+	}
+	if outLow.ForceSpeedCurves[0].AdhesionLimitKgf <= 0 {
+		t.Fatalf("expected positive adhesion_limit_kgf in force-speed curves")
+	}
+}
+
+func TestHeadwayEndpoint(t *testing.T) {
+	app := setupTestApp()
+	presets := domain.DefaultPresets()
+
+	payload, _ := json.Marshal(HeadwayRequest{
+		Train:  presets.Trains[3], // High-Speed EMU
+		Route:  presets.Routes[2], // Urban Metro 5 stops
+		Config: control.DefaultHeadwayConfig(),
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/headway", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req, -1)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/headway, got err=%v status=%d", err, resp.StatusCode)
+	}
+
+	var out control.HeadwayAnalysisResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("failed to decode headway response: %v", err)
+	}
+	if len(out.Systems) != 4 || out.Systems[3].PracticalCapacityTPH <= 0 {
+		t.Fatalf("unexpected headway output: systems=%d", len(out.Systems))
+	}
 }

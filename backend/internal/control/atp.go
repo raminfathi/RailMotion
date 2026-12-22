@@ -2,6 +2,7 @@ package control
 
 import (
 	"math"
+	"sort"
 
 	"github.com/raminfathi/railmotion/internal/domain"
 	"github.com/raminfathi/railmotion/internal/physics"
@@ -18,181 +19,348 @@ const (
 	ATPEBIActive ATPStatus = "ebi_active"
 )
 
-// ATPCurvePoint holds ETCS speed supervision ceilings at a given track position.
+// ATPCurvePoint holds ETCS SUBSET-026 speed supervision ceilings at a given track position.
+// Strict monotonic ordering holds at every position:
+//
+//	Indication <= Permitted <= Warning <= SBI <= EBI <= EBD (on braking approaches)
 type ATPCurvePoint struct {
-	PositionM    float64 `json:"position_m"`
-	MRSPKmh      float64 `json:"mrsp_kmh"`      // Most Restrictive Speed Profile
-	PermittedKmh float64 `json:"permitted_kmh"` // V_perm (driver target ceiling)
-	WarningKmh   float64 `json:"warning_kmh"`   // V_warn (audible/visual warning)
-	SBIKmh       float64 `json:"sbi_kmh"`       // Service Brake Intervention
-	EBIKmh       float64 `json:"ebi_kmh"`       // Emergency Brake Intervention
+	PositionM     float64 `json:"position_m"`
+	MRSPKmh       float64 `json:"mrsp_kmh"`                 // Most Restrictive Speed Profile (incl. active TSRs)
+	IndicationKmh float64 `json:"indication_kmh,omitempty"` // I: Driver brake-start advisory curve
+	PermittedKmh  float64 `json:"permitted_kmh"`            // P: Driver target ceiling
+	WarningKmh    float64 `json:"warning_kmh"`              // W: Audible/visual warning ceiling
+	SBIKmh        float64 `json:"sbi_kmh"`                  // SBI: Service Brake Intervention
+	EBIKmh        float64 `json:"ebi_kmh"`                  // EBI: Emergency Brake Intervention
+	EBDKmh        float64 `json:"ebd_kmh,omitempty"`        // EBD: Physical Emergency Brake Deceleration curve
 }
 
-// ATPConfig configures ETCS braking curve margins and reaction times.
+// ATPConfig configures ETCS SUBSET-026 braking curve margins and reaction times.
 type ATPConfig struct {
-	StepM            float64 `json:"step_m"`             // Spatial sampling step (default 25 m)
-	EBIBuildupTimeS  float64 `json:"ebi_buildup_time_s"` // Brake build-up/reaction time for EBI (default 2.0 s)
-	SBIBuildupTimeS  float64 `json:"sbi_buildup_time_s"` // Additional reaction margin for SBI (default 3.5 s)
-	PermittedMarginS float64 `json:"permitted_margin_s"` // Driver reaction margin before SBI (default 4.0 s)
-	WarningMarginKmh float64 `json:"warning_margin_kmh"` // Speed offset above Permitted (default 3.0 km/h)
-	SBIOffsetKmh     float64 `json:"sbi_offset_kmh"`     // Ceiling offset above MRSP for SBI (default 5.0 km/h)
-	EBIOffsetKmh     float64 `json:"ebi_offset_kmh"`     // Ceiling offset above MRSP for EBI (default 8.0 km/h)
+	StepM             float64                  `json:"step_m"`                        // Spatial sampling step (default 25 m)
+	EBIBuildupTimeS   float64                  `json:"ebi_buildup_time_s"`            // T_be: emergency brake build-up time (default 2.0 s)
+	SBIBuildupTimeS   float64                  `json:"sbi_buildup_time_s"`            // T_bs: service brake intervention margin (default 3.5 s)
+	WarningMarginS    float64                  `json:"warning_margin_s,omitempty"`    // T_warning before SBI (default 2.0 s)
+	PermittedMarginS  float64                  `json:"permitted_margin_s"`            // T_driver margin before SBI (default 4.0 s)
+	IndicationMarginS float64                  `json:"indication_margin_s,omitempty"` // T_ind before Permitted (default 4.0 s)
+	WarningMarginKmh  float64                  `json:"warning_margin_kmh"`            // CSM warning offset above MRSP (default 3.0 km/h)
+	SBIOffsetKmh      float64                  `json:"sbi_offset_kmh"`                // CSM SBI offset above MRSP (default 5.0 km/h)
+	EBIOffsetKmh      float64                  `json:"ebi_offset_kmh"`                // CSM EBI offset above MRSP (default 8.0 km/h)
+	Environment       domain.EnvironmentConfig `json:"environment,omitempty"`         // Rail adhesion / weather conditions
 }
 
-// DefaultATPConfig returns standard ETCS-inspired supervision parameters.
+// DefaultATPConfig returns standard ETCS SUBSET-026–inspired supervision parameters.
 func DefaultATPConfig() ATPConfig {
 	return ATPConfig{
-		StepM:            25.0,
-		EBIBuildupTimeS:  2.0,
-		SBIBuildupTimeS:  3.5,
-		PermittedMarginS: 4.0,
-		WarningMarginKmh: 3.0,
-		SBIOffsetKmh:     5.0,
-		EBIOffsetKmh:     8.0,
+		StepM:             25.0,
+		EBIBuildupTimeS:   2.0,
+		SBIBuildupTimeS:   3.5,
+		WarningMarginS:    2.0,
+		PermittedMarginS:  4.0,
+		IndicationMarginS: 4.0,
+		WarningMarginKmh:  3.0,
+		SBIOffsetKmh:      5.0,
+		EBIOffsetKmh:      8.0,
 	}
 }
 
-// ComputeATPCurves generates ETCS/ATP braking supervision curves (Permitted, Warning, SBI, EBI)
-// via backward spatial integration from all speed drops, station stops, and end-of-authority.
+// ComputeATPCurves generates ETCS SUBSET-026 braking supervision curves
+// (EBD -> EBI -> SBI -> Warning -> Permitted -> Indication) across all station stops,
+// speed drops, active TSRs, and End-of-Authority.
 func ComputeATPCurves(train domain.TrainConsist, route domain.TrackRoute, cfg ATPConfig) []ATPCurvePoint {
+	return computeATPCurvesInternal(train, route, cfg, route.TotalLengthM(), true)
+}
+
+// ComputeATPCurvesForEOA computes dynamic Movement Authority (MA) supervision curves
+// terminating at a specific End-of-Authority (eoaM), without freezing already-visited stops.
+func ComputeATPCurvesForEOA(train domain.TrainConsist, route domain.TrackRoute, cfg ATPConfig, eoaM float64) []ATPCurvePoint {
+	totalDist := route.TotalLengthM()
+	if eoaM <= 0 || eoaM > totalDist {
+		eoaM = totalDist
+	}
+	return computeATPCurvesInternal(train, route, cfg, eoaM, false)
+}
+
+func computeATPCurvesInternal(
+	train domain.TrainConsist,
+	route domain.TrackRoute,
+	cfg ATPConfig,
+	eoaM float64,
+	includeAllStationStops bool,
+) []ATPCurvePoint {
 	if cfg.StepM <= 0 {
 		cfg.StepM = 25.0
 	}
+	if cfg.WarningMarginS <= 0 {
+		cfg.WarningMarginS = 2.0
+	}
+	if cfg.IndicationMarginS <= 0 {
+		cfg.IndicationMarginS = 4.0
+	}
+
 	totalDist := route.TotalLengthM()
 	if totalDist <= 0 || len(route.Segments) == 0 {
 		return nil
 	}
 
+	trainLen := train.TotalLengthM()
 	n := int(math.Ceil(totalDist/cfg.StepM)) + 1
 	curves := make([]ATPCurvePoint, n)
+	mrspMs := make([]float64, n)
 
-	// 1. Initialize static MRSP (Most Restrictive Speed Profile) and ceiling offsets
+	// 1. Static MRSP (includes distributed tail-end speed release + active TSRs)
 	for i := 0; i < n; i++ {
 		pos := math.Min(float64(i)*cfg.StepM, totalDist)
-		seg := segmentAt(route, pos)
-		mrsp := seg.SpeedLimitKmh
+		eff := physics.EffectiveTrackProfile(route, pos, trainLen)
+		mrsp := eff.SpeedLimitKmh
 		if train.Locomotive.MaxSpeedKmh > 0 && train.Locomotive.MaxSpeedKmh < mrsp {
 			mrsp = train.Locomotive.MaxSpeedKmh
 		}
+		mrspMs[i] = physics.KmhToMs(mrsp)
 		curves[i] = ATPCurvePoint{
-			PositionM:    pos,
-			MRSPKmh:      mrsp,
-			PermittedKmh: mrsp,
-			WarningKmh:   mrsp + cfg.WarningMarginKmh,
-			SBIKmh:       mrsp + cfg.SBIOffsetKmh,
-			EBIKmh:       mrsp + cfg.EBIOffsetKmh,
+			PositionM:     pos,
+			MRSPKmh:       mrsp,
+			IndicationKmh: mrsp,
+			PermittedKmh:  mrsp,
+			WarningKmh:    mrsp + cfg.WarningMarginKmh,
+			SBIKmh:        mrsp + cfg.SBIOffsetKmh,
+			EBIKmh:        mrsp + cfg.EBIOffsetKmh,
+			EBDKmh:        mrsp + cfg.EBIOffsetKmh,
 		}
 	}
 
-	// Set target speed = 0 at End-of-Authority (route end) and station stops
-	curves[n-1].PermittedKmh = 0
-	curves[n-1].WarningKmh = 0
-	curves[n-1].SBIKmh = 0
-	curves[n-1].EBIKmh = 0
+	// Determine End-of-Authority index and per-leg stop boundaries
+	eoaIdx := int(math.Round(eoaM / cfg.StepM))
+	if eoaIdx < 0 {
+		eoaIdx = 0
+	}
+	if eoaIdx >= n {
+		eoaIdx = n - 1
+	}
 
-	for _, st := range route.Stations {
-		idx := int(math.Round(st.PositionM / cfg.StepM))
-		if idx >= 0 && idx < n {
-			curves[idx].PermittedKmh = 0
-			curves[idx].WarningKmh = 0
-			curves[idx].SBIKmh = 0
-			curves[idx].EBIKmh = 0
+	// Zero out everything at and beyond EOA
+	for i := eoaIdx; i < n; i++ {
+		curves[i].IndicationKmh = 0
+		curves[i].PermittedKmh = 0
+		curves[i].WarningKmh = 0
+		curves[i].SBIKmh = 0
+		curves[i].EBIKmh = 0
+		curves[i].EBDKmh = 0
+	}
+
+	// Build sorted stop boundaries strictly inside (0, eoaIdx)
+	legEnds := make([]int, 0, len(route.Stations)+1)
+	if includeAllStationStops {
+		stopIdxs := make([]int, 0, len(route.Stations))
+		for _, st := range route.Stations {
+			idx := int(math.Round(st.PositionM / cfg.StepM))
+			if idx > 0 && idx < eoaIdx {
+				stopIdxs = append(stopIdxs, idx)
+			}
+		}
+		sort.Ints(stopIdxs)
+		for _, idx := range stopIdxs {
+			if len(legEnds) == 0 || legEnds[len(legEnds)-1] != idx {
+				legEnds = append(legEnds, idx)
+			}
 		}
 	}
+	legEnds = append(legEnds, eoaIdx)
 
 	me := train.EffectiveMassKg()
 	mTotalKg := train.TotalMassTon() * 1000.0
+	effServiceBeta := physics.EffectiveBrakeBeta(train, false, cfg.Environment)
+	effEmergencyBeta := physics.EffectiveBrakeBeta(train, true, cfg.Environment)
 
-	// Helper to compute backward braking deceleration (m/s^2) at position pos.
-	// Uses guaranteed brake force + grade/curve effect (conservative: neglects aerodynamic drag).
+	// Guaranteed braking deceleration (conservative: ignores aero drag at v>0, includes distributed grade/curve)
 	brakeDecelAt := func(pos, beta float64) float64 {
-		seg := segmentAt(route, pos)
-		// Base static resistance q0 at v=0 already includes grade + curve + bearing resistance
-		rrZero := physics.TotalResistanceKgf(train, 0, seg.GradePermille, seg.CurveRadiusM)
+		eff := physics.EffectiveTrackProfile(route, pos, trainLen)
+		rrZero := physics.TotalResistanceAdvancedKgf(train, 0, eff, domain.EnvironmentConfig{})
 		netKgf := mTotalKg*beta + rrZero
 		decel := (physics.GravityMS2 * netKgf) / me
-		if decel < 0.15 {
-			decel = 0.15
+		if decel < 0.12 {
+			decel = 0.12
 		}
 		return decel
 	}
 
-	// 2. Backward spatial pass for EBI and SBI braking curves
-	for i := n - 2; i >= 0; i-- {
-		ds := curves[i+1].PositionM - curves[i].PositionM
-		if ds <= 0 {
+	// Time shifts per ETCS SUBSET-026 hierarchy:
+	// EBD -> shift(tEBI) -> EBI -> shift(tSBI) -> SBI -> shift(tWarn) -> W -> shift(tPerm) -> P -> shift(tInd) -> I
+	tEBI := math.Max(0, cfg.EBIBuildupTimeS)
+	tSBI := math.Max(tEBI, cfg.SBIBuildupTimeS)
+	tWarn := tSBI + math.Min(cfg.WarningMarginS, math.Max(0.5, cfg.PermittedMarginS*0.5))
+	tPerm := tSBI + math.Max(cfg.WarningMarginS+0.5, cfg.PermittedMarginS)
+	tInd := tPerm + math.Max(1.0, cfg.IndicationMarginS)
+
+	// 2. For each inter-station leg [legStart, legEnd], compute pure kinematic EBD & SBD backward,
+	//    then apply exact SUBSET-026 spatial-time shifting (v <= base(s + v * t_shift)).
+	legStart := 0
+	for _, legEnd := range legEnds {
+		if legEnd <= legStart {
 			continue
 		}
-		midPos := 0.5 * (curves[i].PositionM + curves[i+1].PositionM)
+		legLen := legEnd - legStart + 1
+		ebdMs := make([]float64, legLen)
+		sbdMs := make([]float64, legLen)
 
-		// EBI curve integration: v_i^2 = v_{i+1}^2 + 2 * a_eb * ds_eff
-		// Account for brake build-up reaction distance: v_i * t_eb_buildup
-		aEB := brakeDecelAt(midPos, train.EmergencyBrakeBeta)
-		vNextEB := physics.KmhToMs(curves[i+1].EBIKmh)
-		vEB := solveSpeedWithReaction(vNextEB, aEB, ds, cfg.EBIBuildupTimeS)
-		vEBKmh := physics.MsToKmh(vEB)
-		if vEBKmh < curves[i].EBIKmh {
-			curves[i].EBIKmh = vEBKmh
+		// Initialize kinematic base profiles from MRSP (with zero target at legEnd)
+		for k := 0; k < legLen; k++ {
+			gi := legStart + k
+			ebdMs[k] = mrspMs[gi] + physics.KmhToMs(cfg.EBIOffsetKmh)
+			sbdMs[k] = mrspMs[gi]
+		}
+		ebdMs[legLen-1] = 0
+		sbdMs[legLen-1] = 0
+
+		// Pure kinematic backward integration (no reaction-time dilution!)
+		for k := legLen - 2; k >= 0; k-- {
+			gi := legStart + k
+			ds := curves[gi+1].PositionM - curves[gi].PositionM
+			if ds <= 0 {
+				continue
+			}
+			midPos := 0.5 * (curves[gi].PositionM + curves[gi+1].PositionM)
+
+			aEB := brakeDecelAt(midPos, effEmergencyBeta)
+			vEB := math.Sqrt(ebdMs[k+1]*ebdMs[k+1] + 2.0*aEB*ds)
+			if vEB < ebdMs[k] {
+				ebdMs[k] = vEB
+			}
+
+			aSB := brakeDecelAt(midPos, effServiceBeta)
+			vSB := math.Sqrt(sbdMs[k+1]*sbdMs[k+1] + 2.0*aSB*ds)
+			if vSB < sbdMs[k] {
+				sbdMs[k] = vSB
+			}
 		}
 
-		// SBI curve integration using service brake beta + SBI reaction margin
-		aSB := brakeDecelAt(midPos, train.ServiceBrakeBeta)
-		vNextSB := physics.KmhToMs(curves[i+1].SBIKmh)
-		vSB := solveSpeedWithReaction(vNextSB, aSB, ds, cfg.SBIBuildupTimeS)
-		vSBKmh := physics.MsToKmh(vSB)
-		if vSBKmh < curves[i].SBIKmh {
-			curves[i].SBIKmh = vSBKmh
+		// Apply exact ETCS SUBSET-026 time shifts at every point in the leg
+		for k := 0; k < legLen; k++ {
+			gi := legStart + k
+			// Preserve the intermediate station stop (v=0) at the boundary between legs
+			if legStart > 0 && k == 0 {
+				continue
+			}
+			if k == legLen-1 {
+				curves[gi].EBDKmh = 0
+				curves[gi].EBIKmh = 0
+				curves[gi].SBIKmh = 0
+				curves[gi].WarningKmh = 0
+				curves[gi].PermittedKmh = 0
+				curves[gi].IndicationKmh = 0
+				continue
+			}
+
+			mrsp := curves[gi].MRSPKmh
+			ceilEBI := physics.KmhToMs(mrsp + cfg.EBIOffsetKmh)
+			ceilSBI := physics.KmhToMs(mrsp + cfg.SBIOffsetKmh)
+			ceilWarn := physics.KmhToMs(mrsp + cfg.WarningMarginKmh)
+			ceilPerm := mrspMs[gi]
+
+			vEBD := ebdMs[k]
+			vEBI := solveTimeShiftedCurve(ebdMs, k, cfg.StepM, tEBI, ceilEBI)
+			vSBI := math.Min(
+				solveTimeShiftedCurve(sbdMs, k, cfg.StepM, tSBI, ceilSBI),
+				solveTimeShiftedCurve(ebdMs, k, cfg.StepM, tSBI, ceilSBI),
+			)
+			vWarn := solveTimeShiftedCurve(sbdMs, k, cfg.StepM, tWarn, ceilWarn)
+			vPerm := solveTimeShiftedCurve(sbdMs, k, cfg.StepM, tPerm, ceilPerm)
+			vInd := solveTimeShiftedCurve(sbdMs, k, cfg.StepM, tInd, ceilPerm)
+
+			ebdKmh := physics.MsToKmh(vEBD)
+			ebiKmh := physics.MsToKmh(vEBI)
+			sbiKmh := physics.MsToKmh(vSBI)
+			warnKmh := physics.MsToKmh(vWarn)
+			permKmh := physics.MsToKmh(vPerm)
+			indKmh := physics.MsToKmh(vInd)
+
+			// Preserve strict ETCS hierarchy: Indication <= Permitted <= Warning <= SBI <= EBI <= EBD
+			if ebiKmh > ebdKmh {
+				ebiKmh = ebdKmh
+			}
+			if sbiKmh > ebiKmh-0.8 {
+				sbiKmh = math.Max(0, ebiKmh-0.8)
+			}
+			if warnKmh > sbiKmh-0.5 {
+				warnKmh = math.Max(0, sbiKmh-0.5)
+			}
+			if permKmh > warnKmh {
+				permKmh = warnKmh
+			}
+			if permKmh > sbiKmh-1.0 {
+				permKmh = math.Max(0, sbiKmh-1.0)
+			}
+			if indKmh > permKmh {
+				indKmh = permKmh
+			}
+
+			curves[gi].EBDKmh = ebdKmh
+			curves[gi].EBIKmh = ebiKmh
+			curves[gi].SBIKmh = sbiKmh
+			curves[gi].WarningKmh = warnKmh
+			curves[gi].PermittedKmh = permKmh
+			curves[gi].IndicationKmh = indKmh
 		}
 
-		// Permitted curve integration with additional driver warning/indication reaction margin
-		vNextPerm := physics.KmhToMs(curves[i+1].PermittedKmh)
-		vPerm := solveSpeedWithReaction(vNextPerm, aSB, ds, cfg.SBIBuildupTimeS+cfg.PermittedMarginS)
-		vPermKmh := physics.MsToKmh(vPerm)
-		if vPermKmh < curves[i].PermittedKmh {
-			curves[i].PermittedKmh = vPermKmh
-		}
-
-		// Enforce strict monotonic ordering: Permitted <= Warning <= SBI <= EBI
-		if curves[i].SBIKmh > curves[i].EBIKmh-1.0 {
-			curves[i].SBIKmh = math.Max(0, curves[i].EBIKmh-1.0)
-		}
-		if curves[i].PermittedKmh > curves[i].SBIKmh-1.0 {
-			curves[i].PermittedKmh = math.Max(0, curves[i].SBIKmh-1.0)
-		}
-		warn := curves[i].PermittedKmh + cfg.WarningMarginKmh
-		if warn > curves[i].SBIKmh-0.5 {
-			warn = math.Max(curves[i].PermittedKmh, curves[i].SBIKmh-0.5)
-		}
-		curves[i].WarningKmh = warn
+		legStart = legEnd
 	}
 
 	return curves
 }
 
-// solveSpeedWithReaction solves the backward kinematic equation over spatial step ds
-// including reaction/build-up time tReact:
+// solveTimeShiftedCurve finds the largest v in [0, ceilingMs] satisfying:
 //
-//	(v^2 - vNext^2) / (2 * a) + (v - vNext) * tReact_step = ds  (bounded smoothly)
+//	v <= min_{x in [s_k, s_k + v * tShiftS]} baseCurveMs(x)
 //
-// Using local effective reaction scaling so each ds step stays consistent with total reaction distance.
-func solveSpeedWithReaction(vNextMs, decelMS2, ds, tReactS float64) float64 {
-	// Direct braking step without reaction dilution when approaching target speed
-	// Total braking + reaction distance from speed v to 0 is v^2/(2a) + v*tReact.
-	// Differentiating wrt v gives: (v/a + tReact) * dv = ds => we solve v^2/(2a) + v*tReact = dNext + ds
-	dNext := (vNextMs*vNextMs)/(2.0*decelMS2) + vNextMs*tReactS
-	dTotal := dNext + ds
+// Taking the minimum across the entire lookahead interval [s_k, s_k + v*tShiftS] guarantees
+// monotonicity, preserves full v*tShiftS reaction margins on non-zero speed drops,
+// and never skips over short Temporary Speed Restrictions (TSRs).
+func solveTimeShiftedCurve(baseCurveMs []float64, k int, stepM, tShiftS, ceilingMs float64) float64 {
+	if ceilingMs <= 0 || k >= len(baseCurveMs)-1 {
+		return 0
+	}
+	if tShiftS <= 0 {
+		return math.Min(ceilingMs, baseCurveMs[k])
+	}
 
-	// Solve quadratic: (1/(2a))*v^2 + tReact*v - dTotal = 0
-	aCoeff := 0.5 / decelMS2
-	disc := tReactS*tReactS + 4.0*aCoeff*dTotal
-	if disc < 0 {
-		return vNextMs
+	minAhead := func(distM float64) float64 {
+		if distM <= 0 {
+			return baseCurveMs[k]
+		}
+		lastIdx := len(baseCurveMs) - 1
+		steps := distM / stepM
+		endFloat := float64(k) + steps
+		if endFloat >= float64(lastIdx) {
+			return 0 // Reaches or crosses leg End-of-Authority (v=0)
+		}
+		endIdx := int(math.Floor(endFloat))
+		frac := endFloat - float64(endIdx)
+		endVal := baseCurveMs[endIdx] + frac*(baseCurveMs[endIdx+1]-baseCurveMs[endIdx])
+
+		minV := math.Min(baseCurveMs[k], endVal)
+		for idx := k + 1; idx <= endIdx; idx++ {
+			if baseCurveMs[idx] < minV {
+				minV = baseCurveMs[idx]
+			}
+		}
+		return minV
 	}
-	v := (-tReactS + math.Sqrt(disc)) / (2.0 * aCoeff)
-	if v < vNextMs {
-		return vNextMs
+
+	// Fast path for flat CSM regions (~90% of track points)
+	if minAhead(ceilingMs*tShiftS) >= ceilingMs {
+		return ceilingMs
 	}
-	return v
+
+	lo := 0.0
+	hi := ceilingMs
+	for iter := 0; iter < 20; iter++ {
+		mid := 0.5 * (lo + hi)
+		if minAhead(mid*tShiftS) >= mid {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // SampleATPCurve interpolates the ETCS supervision ceilings at any track position s.
@@ -229,12 +397,14 @@ func SampleATPCurve(curves []ATPCurvePoint, s float64) ATPCurvePoint {
 	alpha := (s - c0.PositionM) / span
 
 	return ATPCurvePoint{
-		PositionM:    s,
-		MRSPKmh:      c0.MRSPKmh + alpha*(c1.MRSPKmh-c0.MRSPKmh),
-		PermittedKmh: c0.PermittedKmh + alpha*(c1.PermittedKmh-c0.PermittedKmh),
-		WarningKmh:   c0.WarningKmh + alpha*(c1.WarningKmh-c0.WarningKmh),
-		SBIKmh:       c0.SBIKmh + alpha*(c1.SBIKmh-c0.SBIKmh),
-		EBIKmh:       c0.EBIKmh + alpha*(c1.EBIKmh-c0.EBIKmh),
+		PositionM:     s,
+		MRSPKmh:       c0.MRSPKmh + alpha*(c1.MRSPKmh-c0.MRSPKmh),
+		IndicationKmh: c0.IndicationKmh + alpha*(c1.IndicationKmh-c0.IndicationKmh),
+		PermittedKmh:  c0.PermittedKmh + alpha*(c1.PermittedKmh-c0.PermittedKmh),
+		WarningKmh:    c0.WarningKmh + alpha*(c1.WarningKmh-c0.WarningKmh),
+		SBIKmh:        c0.SBIKmh + alpha*(c1.SBIKmh-c0.SBIKmh),
+		EBIKmh:        c0.EBIKmh + alpha*(c1.EBIKmh-c0.EBIKmh),
+		EBDKmh:        c0.EBDKmh + alpha*(c1.EBDKmh-c0.EBDKmh),
 	}
 }
 
@@ -267,13 +437,4 @@ func EvaluateATPSupervision(point ATPCurvePoint, vKmh float64, prevStatus ATPSta
 	default:
 		return ATPNormal
 	}
-}
-
-func segmentAt(route domain.TrackRoute, s float64) domain.TrackSegment {
-	for _, sg := range route.Segments {
-		if s >= sg.StartM && s <= sg.EndM {
-			return sg
-		}
-	}
-	return route.Segments[len(route.Segments)-1]
 }

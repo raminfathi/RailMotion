@@ -146,3 +146,172 @@ func TestLiveCabATPIntervention(t *testing.T) {
 		t.Fatal("expected ATP intervention when driver ignored speed limit drop")
 	}
 }
+
+func TestATPCurvesStretchInLowAdhesion(t *testing.T) {
+	train := makeControlTestTrain()
+	route := domain.TrackRoute{
+		ID:   "stop-test",
+		Name: "Braking Distance Weather Test",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 6000, GradePermille: 0, SpeedLimitKmh: 140},
+		},
+	}
+
+	dryCfg := DefaultATPConfig()
+	dryCfg.Environment = domain.EnvironmentConfig{RailCondition: domain.RailDry, UseCurtiusKniffler: true}
+	lowCfg := DefaultATPConfig()
+	lowCfg.Environment = domain.EnvironmentConfig{RailCondition: domain.RailLowAdhesion, UseCurtiusKniffler: true}
+
+	dryCurves := ComputeATPCurves(train, route, dryCfg)
+	lowCurves := ComputeATPCurves(train, route, lowCfg)
+
+	// 1200m before End-of-Authority, low-adhesion must enforce a significantly lower Permitted & EBI ceiling
+	pDry := SampleATPCurve(dryCurves, 4800.0)
+	pLow := SampleATPCurve(lowCurves, 4800.0)
+	if pLow.PermittedKmh >= pDry.PermittedKmh-10.0 || pLow.EBIKmh >= pDry.EBIKmh-10.0 {
+		t.Fatalf("expected low-adhesion ATP curves to stretch further upstream: dry=(Perm %.1f, EBI %.1f), low=(Perm %.1f, EBI %.1f)",
+			pDry.PermittedKmh, pDry.EBIKmh, pLow.PermittedKmh, pLow.EBIKmh)
+	}
+}
+
+func TestCabSessionStationDepartureNoEBITrap(t *testing.T) {
+	train := makeControlTestTrain()
+	route := domain.TrackRoute{
+		ID:   "two-leg-cab",
+		Name: "Two Leg Cab Route",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 6000, GradePermille: 0, SpeedLimitKmh: 100},
+		},
+		Stations: []domain.StationStop{
+			{Name: "Mid Stop", PositionM: 2500, DwellTimeS: 5},
+		},
+	}
+
+	session := NewCabSession(train, route, nil)
+	session.SetInput(DriverInput{Mode: CabModeATO})
+
+	reachedMid := false
+	departedMidCleanly := false
+	for step := 0; step < 2500; step++ {
+		frame := session.Step(0.5)
+		if frame.Telemetry.PositionM >= 2495 && frame.Telemetry.Regime == domain.RegimeDwell {
+			reachedMid = true
+		}
+		if reachedMid && frame.Telemetry.PositionM > 2650 && frame.Telemetry.SpeedKmh > 20.0 {
+			departedMidCleanly = true
+			if frame.ATPStatus == ATPEBIActive {
+				t.Fatalf("false EBI triggered while departing intermediate station at s=%.1fm, v=%.1fkm/h",
+					frame.Telemetry.PositionM, frame.Telemetry.SpeedKmh)
+			}
+			break
+		}
+	}
+
+	if !reachedMid {
+		t.Fatal("expected ATO cab session to stop and dwell at intermediate station")
+	}
+	if !departedMidCleanly {
+		t.Fatal("expected ATO cab session to extend MA and depart intermediate station cleanly without EBI lockup")
+	}
+}
+
+func TestETCSSubset026NonZeroTargetAndShortTSR(t *testing.T) {
+	train := makeControlTestTrain()
+	train.Locomotive.LengthM = 20.0
+	train.Wagon.LengthM = 25.0 // Total train length = 320 m
+
+	route := domain.TrackRoute{
+		ID:   "tsr-subset026",
+		Name: "TSR & SUBSET-026 Test",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 12000, GradePermille: 0, SpeedLimitKmh: 160},
+		},
+		TSRs: []domain.TemporarySpeedRestriction{
+			{
+				ID:            "tsr-1",
+				StartM:        6000,
+				EndM:          6300, // Short 300 m TSR
+				SpeedLimitKmh: 40,
+				Reason:        "Bridge Inspection",
+				Active:        true,
+			},
+		},
+	}
+
+	cfg := DefaultATPConfig()
+	curves := ComputeATPCurves(train, route, cfg)
+
+	// 1. Verify full ETCS SUBSET-026 hierarchy: Indication <= Permitted <= Warning <= SBI <= EBI <= EBD
+	for i, pt := range curves {
+		if pt.IndicationKmh > pt.PermittedKmh+1e-6 ||
+			pt.PermittedKmh > pt.WarningKmh+1e-6 ||
+			pt.WarningKmh > pt.SBIKmh+1e-6 ||
+			pt.SBIKmh > pt.EBIKmh+1e-6 ||
+			pt.EBIKmh > pt.EBDKmh+1e-6 {
+			t.Fatalf("SUBSET-026 order violation at idx %d (s=%.1f): I=%.1f P=%.1f W=%.1f SBI=%.1f EBI=%.1f EBD=%.1f",
+				i, pt.PositionM, pt.IndicationKmh, pt.PermittedKmh, pt.WarningKmh, pt.SBIKmh, pt.EBIKmh, pt.EBDKmh)
+		}
+	}
+
+	// 2. Verify short TSR is NOT skipped and enforces 40 km/h inside AND tail-end clearance until 6300+320=6620m
+	atTSR := SampleATPCurve(curves, 6100)
+	if atTSR.MRSPKmh != 40.0 || atTSR.PermittedKmh > 40.5 {
+		t.Fatalf("expected active TSR 40 km/h at 6100m, got MRSP=%.1f Perm=%.1f", atTSR.MRSPKmh, atTSR.PermittedKmh)
+	}
+	beforeTailClear := SampleATPCurve(curves, 6500)
+	if beforeTailClear.MRSPKmh != 40.0 {
+		t.Fatalf("expected tail-end TSR enforcement at 6500m (tail at 6180m), got MRSP=%.1f", beforeTailClear.MRSPKmh)
+	}
+	afterTailClear := SampleATPCurve(curves, 6700)
+	if afterTailClear.MRSPKmh < 150.0 {
+		t.Fatalf("expected speed release after tail clears TSR at 6700m, got MRSP=%.1f", afterTailClear.MRSPKmh)
+	}
+
+	// 3. Verify SUBSET-026 reaction shift BEFORE 6000m: at 5920m (80m upstream of TSR),
+	// 40 km/h * 7.5s = 83.3m -> Permitted must ALREADY be down at ~40 km/h (no reaction-time dilution!)
+	upstream := SampleATPCurve(curves, 5920)
+	if upstream.PermittedKmh > 42.0 {
+		t.Fatalf("expected SUBSET-026 Permitted curve to reach ~40 km/h 80m before TSR, got %.1f km/h", upstream.PermittedKmh)
+	}
+}
+
+func TestUIC406HeadwayFixedBlockVsETCSMovingBlock(t *testing.T) {
+	presets := domain.DefaultPresets()
+	train := presets.Trains[0] // ER24PC + 10 coaches
+	route := presets.Routes[0] // 80 km Flat Express with 1 hub stop
+
+	cfg := DefaultHeadwayConfig()
+	res := ComputeHeadwayCapacity(train, route, cfg)
+	if res.Stalled || len(res.Systems) != 4 {
+		t.Fatalf("expected 4 signalling systems without stall, got len=%d stalled=%v", len(res.Systems), res.Stalled)
+	}
+
+	h3 := res.Systems[0].MinHeadwayS
+	h4 := res.Systems[1].MinHeadwayS
+	hL2 := res.Systems[2].MinHeadwayS
+	hL3 := res.Systems[3].MinHeadwayS
+
+	// Physical monotonicity: Moving Block (ETCS L3) < ETCS L2 < 3-Aspect Fixed Block
+	if !(hL3 < hL2 && hL2 < h3 && h4 <= h3) {
+		t.Fatalf("unexpected headway ordering: 3-Asp=%.1fs, 4-Asp=%.1fs, ETCS-L2=%.1fs, ETCS-L3=%.1fs",
+			h3, h4, hL2, hL3)
+	}
+	if res.Systems[3].PracticalCapacityTPH <= res.Systems[0].PracticalCapacityTPH {
+		t.Fatalf("expected ETCS L3 Moving Block practical capacity (%.1f) > 3-Aspect (%.1f)",
+			res.Systems[3].PracticalCapacityTPH, res.Systems[0].PracticalCapacityTPH)
+	}
+	if len(res.Systems[0].BlockingStairway) == 0 || len(res.Systems[3].StringlineTrains) != 4 {
+		t.Fatalf("expected blocking stairway and 4 stringline trains")
+	}
+
+	// Verify injecting a severe 30 km/h TSR increases headway / reduces capacity
+	routeWithTSR := route
+	routeWithTSR.TSRs = []domain.TemporarySpeedRestriction{
+		{ID: "tsr-cap", StartM: 12000, EndM: 18000, SpeedLimitKmh: 30, Reason: "Rail Renewal", Active: true},
+	}
+	resTSR := ComputeHeadwayCapacity(train, routeWithTSR, cfg)
+	if resTSR.Systems[0].MinHeadwayS <= h3 {
+		t.Fatalf("expected 30 km/h 6km TSR to increase 3-Aspect headway: base=%.1fs, withTSR=%.1fs",
+			h3, resTSR.Systems[0].MinHeadwayS)
+	}
+}

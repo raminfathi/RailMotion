@@ -2,6 +2,7 @@ package control
 
 import (
 	"math"
+	"sort"
 	"sync"
 
 	"github.com/raminfathi/railmotion/internal/domain"
@@ -29,10 +30,12 @@ type CabTelemetryFrame struct {
 	Telemetry          domain.TelemetryPoint `json:"telemetry"`
 	ATPStatus          ATPStatus             `json:"atp_status"`
 	ATPIntervention    bool                  `json:"atp_intervention"`
+	IndicationSpeedKmh float64               `json:"indication_speed_kmh,omitempty"`
 	PermittedSpeedKmh  float64               `json:"permitted_speed_kmh"`
 	WarningSpeedKmh    float64               `json:"warning_speed_kmh"`
 	SBISpeedKmh        float64               `json:"sbi_speed_kmh"`
 	EBISpeedKmh        float64               `json:"ebi_speed_kmh"`
+	TSRActive          bool                  `json:"tsr_active,omitempty"`
 	Mode               CabMode               `json:"mode"`
 	ActiveThrottle     float64               `json:"active_throttle"`
 	ActiveBrake        float64               `json:"active_brake"`
@@ -41,38 +44,91 @@ type CabTelemetryFrame struct {
 	Finished           bool                  `json:"finished"`
 }
 
-// CabSession maintains thread-safe live train physics + ATP supervision state.
+// CabSession maintains thread-safe live train physics + dynamic Movement Authority ATP supervision.
 type CabSession struct {
-	mu           sync.Mutex
-	train        domain.TrainConsist
-	route        domain.TrackRoute
-	atpCurves    []ATPCurvePoint
-	coastZones   []domain.CoastZone
-	input        DriverInput
-	s            float64
-	v            float64
-	t            float64
-	cumFuelL     float64
-	cumEnergyKWh float64
-	cumRegenKWh  float64
-	atpStatus    ATPStatus
-	stationDone  []bool
-	dwellRemainS float64
-	finished     bool
+	mu             sync.Mutex
+	train          domain.TrainConsist
+	route          domain.TrackRoute
+	env            domain.EnvironmentConfig
+	atpCfg         ATPConfig
+	atpCurves      []ATPCurvePoint
+	coastZones     []domain.CoastZone
+	stations       []domain.StationStop
+	nextStationIdx int
+	input          DriverInput
+	s              float64
+	v              float64
+	t              float64
+	brakeTempC     float64
+	cumBrakeHeatMJ float64
+	cumFuelL       float64
+	cumEnergyKWh   float64
+	cumRegenKWh    float64
+	atpStatus      ATPStatus
+	dwellRemainS   float64
+	finished       bool
 }
 
-// NewCabSession initializes a live driving session at s=0, v=0 with precomputed ATP curves.
+// NewCabSession initializes a live driving session at s=0, v=0 with default dry environment.
 func NewCabSession(train domain.TrainConsist, route domain.TrackRoute, coastZones []domain.CoastZone) *CabSession {
-	curves := ComputeATPCurves(train, route, DefaultATPConfig())
-	return &CabSession{
-		train:       train,
-		route:       route,
-		atpCurves:   curves,
-		coastZones:  coastZones,
-		input:       DriverInput{Mode: CabModeManual},
-		atpStatus:   ATPNormal,
-		stationDone: make([]bool, len(route.Stations)),
+	return NewCabSessionWithEnv(train, route, coastZones, domain.EnvironmentConfig{})
+}
+
+// NewCabSessionWithEnv initializes a live driving session with full weather/adhesion & dynamic MA.
+func NewCabSessionWithEnv(
+	train domain.TrainConsist,
+	route domain.TrackRoute,
+	coastZones []domain.CoastZone,
+	env domain.EnvironmentConfig,
+) *CabSession {
+	totalDist := route.TotalLengthM()
+	stations := make([]domain.StationStop, 0, len(route.Stations))
+	for _, st := range route.Stations {
+		if st.PositionM > 1.0 && st.PositionM < totalDist-1.0 {
+			stations = append(stations, st)
+		}
 	}
+	sort.Slice(stations, func(i, j int) bool {
+		return stations[i].PositionM < stations[j].PositionM
+	})
+
+	atpCfg := DefaultATPConfig()
+	atpCfg.Environment = env
+
+	session := &CabSession{
+		train:      train,
+		route:      route,
+		env:        env,
+		atpCfg:     atpCfg,
+		coastZones: coastZones,
+		stations:   stations,
+		input:      DriverInput{Mode: CabModeManual},
+		brakeTempC: env.EffectiveAmbientTempC(),
+		atpStatus:  ATPNormal,
+	}
+	session.refreshMovementAuthority()
+	return session
+}
+
+// refreshMovementAuthority updates ETCS curves up to the next unvisited station (or route end),
+// preventing false EBI intervention when departing an intermediate station after dwell.
+func (c *CabSession) refreshMovementAuthority() {
+	eoaM := c.route.TotalLengthM()
+	if c.nextStationIdx < len(c.stations) {
+		eoaM = c.stations[c.nextStationIdx].PositionM
+	}
+	c.atpCurves = ComputeATPCurvesForEOA(c.train, c.route, c.atpCfg, eoaM)
+}
+
+// UpdateTSRs injects or clears Temporary Speed Restrictions mid-run and immediately
+// recomputes the active ETCS SUBSET-026 braking supervision curves.
+func (c *CabSession) UpdateTSRs(tsrs []domain.TemporarySpeedRestriction) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	copied := make([]domain.TemporarySpeedRestriction, len(tsrs))
+	copy(copied, tsrs)
+	c.route.TSRs = copied
+	c.refreshMovementAuthority()
 }
 
 // SetInput updates driver commands or switches between Manual and ATO modes.
@@ -89,6 +145,9 @@ func (c *CabSession) SetInput(in DriverInput) {
 	} else if in.BrakeCommand > 1 {
 		in.BrakeCommand = 1
 	}
+	if in.Mode != CabModeATO {
+		in.Mode = CabModeManual
+	}
 	c.input = in
 }
 
@@ -102,7 +161,11 @@ func (c *CabSession) Step(dtS float64) CabTelemetryFrame {
 	}
 
 	totalDist := c.route.TotalLengthM()
-	seg := segmentAt(c.route, c.s)
+	trainLen := c.train.TotalLengthM()
+	totalAxles := c.train.TotalAxles()
+	ambientTempC := c.env.EffectiveAmbientTempC()
+
+	effTrack := physics.EffectiveTrackProfile(c.route, c.s, trainLen)
 	atpPt := SampleATPCurve(c.atpCurves, c.s)
 	vKmh := physics.MsToKmh(c.v)
 
@@ -118,21 +181,35 @@ func (c *CabSession) Step(dtS float64) CabTelemetryFrame {
 	// Handle active station dwell timer
 	if c.dwellRemainS > 0 {
 		c.dwellRemainS -= dtS
-		e := physics.ComputeInstantEnergy(c.train, 0, 0, 0, dtS)
+		e := physics.ComputeInstantEnergyWithDynamic(c.train, 0, 0, 0, dtS)
 		c.cumFuelL += e.FuelConsumedL
 		c.cumEnergyKWh += e.EnergyConsumedKWh
+		c.brakeTempC, _ = physics.BrakeThermalStep(c.brakeTempC, 0, 0, dtS, totalAxles, ambientTempC)
 		c.t += dtS
-		return c.buildFrame(seg, atpPt, 0, 0, 0, domain.RegimeDwell, e, atpIntervention, 0, 0)
+		if c.dwellRemainS <= 0 {
+			c.dwellRemainS = 0
+			// Dwell finished: extend Movement Authority to the next station / EOA
+			c.refreshMovementAuthority()
+			atpPt = SampleATPCurve(c.atpCurves, c.s)
+			c.atpStatus = ATPNormal
+		}
+		return c.buildFrame(effTrack, atpPt, 0, 0, false, 0, 0, 0, 0, domain.RegimeDwell, e, false, 0, 0, 0)
 	}
 
-	// Check station arrival
-	for i, st := range c.route.Stations {
-		if !c.stationDone[i] && c.s >= st.PositionM-2.0 && c.v <= 0.6 {
-			c.stationDone[i] = true
+	// Check arrival at the active target station only (monotonic index)
+	if c.nextStationIdx < len(c.stations) {
+		st := c.stations[c.nextStationIdx]
+		if c.s >= st.PositionM-2.5 && c.v <= 0.8 {
+			c.nextStationIdx++
 			c.s = st.PositionM
 			c.v = 0
 			c.dwellRemainS = st.DwellTimeS
-			break
+			if c.dwellRemainS <= 0 {
+				c.refreshMovementAuthority()
+			}
+			e := physics.ComputeInstantEnergyWithDynamic(c.train, 0, 0, 0, dtS)
+			c.t += dtS
+			return c.buildFrame(effTrack, atpPt, 0, 0, false, 0, 0, 0, 0, domain.RegimeDwell, e, false, 0, 0, 0)
 		}
 	}
 
@@ -159,19 +236,25 @@ func (c *CabSession) Step(dtS float64) CabTelemetryFrame {
 
 	mTotalKg := c.train.TotalMassTon() * 1000.0
 	me := c.train.EffectiveMassKg()
+	serviceBeta := physics.EffectiveBrakeBeta(c.train, false, c.env)
+	emergencyBeta := physics.EffectiveBrakeBeta(c.train, true, c.env)
 
-	var teKgf, brakeKgf float64
+	var teKgf, brakeKgf, adhLimitKgf float64
+	var wheelSlip bool
 	var regime domain.DrivingRegime
 
-	if c.input.EmergencyStop || c.atpStatus == ATPEBIActive {
-		brakeKgf = mTotalKg * c.train.EmergencyBrakeBeta
+	adhLimitKgf = physics.AdhesionForceLimitKgf(c.train, vKmh, c.env)
+	isEmergency := c.input.EmergencyStop || c.atpStatus == ATPEBIActive
+
+	if isEmergency {
+		brakeKgf = mTotalKg * emergencyBeta
 		regime = domain.RegimeEmergencyBrake
 	} else if brake > 0.01 {
-		brakeKgf = mTotalKg * c.train.ServiceBrakeBeta * brake
+		brakeKgf = mTotalKg * serviceBeta * brake
 		regime = domain.RegimeServiceBrake
 	} else if throttle > 0.01 {
-		teKgf = physics.TractiveEffortKgf(c.train, c.v, throttle)
-		if vKmh <= TransitionSpeedProxy(c.train) {
+		teKgf, adhLimitKgf, wheelSlip = physics.TractiveEffortAdvancedKgf(c.train, c.v, throttle, c.env)
+		if vKmh <= TransitionSpeedProxy(c.train) || wheelSlip {
 			regime = domain.RegimeAccelAdhesion
 		} else {
 			regime = domain.RegimeAccelPower
@@ -180,37 +263,44 @@ func (c *CabSession) Step(dtS float64) CabTelemetryFrame {
 		regime = domain.RegimeCoast
 	}
 
-	// Single-step RK4 integration for smooth real-time dynamics
-	rr := physics.TotalResistanceKgf(c.train, c.v, seg.GradePermille, seg.CurveRadiusM)
-	accelFunc := func(vel float64) float64 {
+	// Single-step RK4 integration with distributed track state and advanced adhesion/resistance
+	rr := physics.TotalResistanceAdvancedKgf(c.train, c.v, effTrack, c.env)
+	accelFunc := func(pos, vel float64) float64 {
 		if vel < 0 {
 			vel = 0
 		}
-		r := physics.TotalResistanceKgf(c.train, vel, seg.GradePermille, seg.CurveRadiusM)
+		tr := physics.EffectiveTrackProfile(c.route, pos, trainLen)
+		r := physics.TotalResistanceAdvancedKgf(c.train, vel, tr, c.env)
 		teLocal := 0.0
 		if throttle > 0.01 && brake <= 0.01 && !atpIntervention && !c.input.EmergencyStop {
-			teLocal = physics.TractiveEffortKgf(c.train, vel, throttle)
+			teLocal, _, _ = physics.TractiveEffortAdvancedKgf(c.train, vel, throttle, c.env)
 		}
 		return (physics.GravityMS2 * (teLocal - brakeKgf - r)) / me
 	}
 
-	k1v := accelFunc(c.v)
+	k1v := accelFunc(c.s, c.v)
 	k1s := c.v
 	v2 := math.Max(0, c.v+0.5*dtS*k1v)
-	k2v := accelFunc(v2)
+	k2v := accelFunc(c.s+0.5*dtS*k1s, v2)
 	k2s := v2
 	v3 := math.Max(0, c.v+0.5*dtS*k2v)
-	k3v := accelFunc(v3)
+	k3v := accelFunc(c.s+0.5*dtS*k2s, v3)
 	k3s := v3
 	v4 := math.Max(0, c.v+dtS*k3v)
-	k4v := accelFunc(v4)
+	k4v := accelFunc(c.s+dtS*k3s, v4)
 	k4s := v4
 
 	nextS := math.Min(totalDist, c.s+(dtS/6.0)*(k1s+2*k2s+2*k3s+k4s))
 	nextV := math.Max(0, c.v+(dtS/6.0)*(k1v+2*k2v+2*k3v+k4v))
 	avgAccel := (k1v + 2*k2v + 2*k3v + k4v) / 6.0
 
-	energyStep := physics.ComputeInstantEnergy(c.train, teKgf, brakeKgf, 0.5*(c.v+nextV), dtS)
+	vAvg := 0.5 * (c.v + nextV)
+	dynBrakeKgf, pneuBrakeKgf := physics.SplitBrakingForce(c.train, brakeKgf, vAvg, isEmergency, c.env)
+	var stepHeatMJ float64
+	c.brakeTempC, stepHeatMJ = physics.BrakeThermalStep(c.brakeTempC, pneuBrakeKgf, vAvg, dtS, totalAxles, ambientTempC)
+	c.cumBrakeHeatMJ += stepHeatMJ
+
+	energyStep := physics.ComputeInstantEnergyWithDynamic(c.train, teKgf, dynBrakeKgf, vAvg, dtS)
 	c.cumFuelL += energyStep.FuelConsumedL
 	c.cumEnergyKWh += energyStep.EnergyConsumedKWh
 	c.cumRegenKWh += energyStep.EnergyRegenKWh
@@ -219,7 +309,10 @@ func (c *CabSession) Step(dtS float64) CabTelemetryFrame {
 	c.v = nextV
 	c.t += dtS
 
-	return c.buildFrame(seg, atpPt, teKgf, rr, brakeKgf, regime, energyStep, atpIntervention, throttle, brake, avgAccel)
+	return c.buildFrame(
+		effTrack, atpPt, teKgf, adhLimitKgf, wheelSlip, rr, brakeKgf, dynBrakeKgf, pneuBrakeKgf,
+		regime, energyStep, atpIntervention, throttle, brake, avgAccel,
+	)
 }
 
 func (c *CabSession) computeATOCommands(permittedKmh, vKmh float64) (throttle, brake float64) {
@@ -244,27 +337,22 @@ func (c *CabSession) computeATOCommands(permittedKmh, vKmh float64) (throttle, b
 }
 
 func (c *CabSession) buildFrame(
-	seg domain.TrackSegment,
+	effTrack physics.EffectiveTrackState,
 	atpPt ATPCurvePoint,
-	teKgf, rrKgf, brakeKgf float64,
+	teKgf, adhLimitKgf float64,
+	wheelSlip bool,
+	rrKgf, brakeKgf, dynBrakeKgf, pneuBrakeKgf float64,
 	regime domain.DrivingRegime,
 	e physics.InstantEnergyStep,
 	atpIntervention bool,
-	throttle, brake float64,
-	accelOpt ...float64,
+	throttle, brake, accel float64,
 ) CabTelemetryFrame {
-	accel := 0.0
-	if len(accelOpt) > 0 {
-		accel = accelOpt[0]
-	}
 	nextName := "Route End"
 	distNext := math.Max(0, c.route.TotalLengthM()-c.s)
-	for i, st := range c.route.Stations {
-		if !c.stationDone[i] && st.PositionM >= c.s {
-			nextName = st.Name
-			distNext = st.PositionM - c.s
-			break
-		}
+	if c.nextStationIdx < len(c.stations) {
+		st := c.stations[c.nextStationIdx]
+		nextName = st.Name
+		distNext = math.Max(0, st.PositionM-c.s)
 	}
 
 	return CabTelemetryFrame{
@@ -275,11 +363,18 @@ func (c *CabSession) buildFrame(
 			SpeedMS:           c.v,
 			SpeedLimitKmh:     atpPt.MRSPKmh,
 			AccelMS2:          accel,
-			GradePermille:     seg.GradePermille,
-			CurveRadiusM:      seg.CurveRadiusM,
+			GradePermille:     effTrack.GradePermille,
+			CurveRadiusM:      effTrack.EffectiveCurveRadiusM,
+			InTunnel:          effTrack.InTunnel,
 			TractiveEffortKgf: teKgf,
+			AdhesionLimitKgf:  adhLimitKgf,
+			WheelSlipActive:   wheelSlip,
 			ResistanceKgf:     rrKgf,
 			BrakingForceKgf:   brakeKgf,
+			DynamicBrakeKgf:   dynBrakeKgf,
+			PneumaticBrakeKgf: pneuBrakeKgf,
+			BrakeTempC:        c.brakeTempC,
+			CumBrakeHeatMJ:    c.cumBrakeHeatMJ,
 			Regime:            regime,
 			PowerWheelKW:      e.PowerWheelKW,
 			FuelRateLPH:       e.FuelRateLPH,
@@ -289,10 +384,12 @@ func (c *CabSession) buildFrame(
 		},
 		ATPStatus:          c.atpStatus,
 		ATPIntervention:    atpIntervention,
+		IndicationSpeedKmh: atpPt.IndicationKmh,
 		PermittedSpeedKmh:  atpPt.PermittedKmh,
 		WarningSpeedKmh:    atpPt.WarningKmh,
 		SBISpeedKmh:        atpPt.SBIKmh,
 		EBISpeedKmh:        atpPt.EBIKmh,
+		TSRActive:          effTrack.TSRActive,
 		Mode:               c.input.Mode,
 		ActiveThrottle:     throttle,
 		ActiveBrake:        brake,

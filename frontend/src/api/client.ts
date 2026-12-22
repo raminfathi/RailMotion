@@ -1,6 +1,9 @@
 import {
   AnalyzeResponse,
   EcoOptimizeResponse,
+  EnvironmentConfig,
+  HeadwayAnalysisResult,
+  HeadwayConfig,
   PresetCatalog,
   TrackRoute,
   TrainConsist,
@@ -8,16 +11,27 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
+async function parseError(res: Response, fallback: string): Promise<Error> {
+  try {
+    const body = await res.json();
+    if (body?.error) return new Error(body.error);
+  } catch {
+    // ignore JSON parse failure
+  }
+  return new Error(`${fallback} (HTTP ${res.status})`);
+}
+
 export async function fetchPresets(): Promise<PresetCatalog> {
   const res = await fetch(`${API_BASE}/api/presets`);
-  if (!res.ok) throw new Error('Failed to load presets');
+  if (!res.ok) throw await parseError(res, 'Failed to load presets');
   return res.json();
 }
 
 export async function runEcoOptimize(
   train: TrainConsist,
   route: TrackRoute,
-  maxTimeIncreasePct: number
+  maxTimeIncreasePct: number,
+  environment: EnvironmentConfig
 ): Promise<EcoOptimizeResponse> {
   const res = await fetch(`${API_BASE}/api/eco-optimize`, {
     method: 'POST',
@@ -29,10 +43,11 @@ export async function runEcoOptimize(
         max_time_increase_pct: maxTimeIncreasePct,
         time_step_s: 0.5,
         trips_per_year: 730,
+        environment,
       },
     }),
   });
-  if (!res.ok) throw new Error('Eco optimization failed');
+  if (!res.ok) throw await parseError(res, 'Eco optimization failed');
   return res.json();
 }
 
@@ -40,8 +55,10 @@ export async function runAnalyze(
   train: TrainConsist,
   gradePermille: number,
   curveRadiusM: number,
+  isTunnel: boolean,
   rulingGradePermille: number,
-  rulingCurveRadiusM: number
+  rulingCurveRadiusM: number,
+  environment: EnvironmentConfig
 ): Promise<AnalyzeResponse> {
   const res = await fetch(`${API_BASE}/api/analyze`, {
     method: 'POST',
@@ -50,19 +67,40 @@ export async function runAnalyze(
       train,
       grade_permille: gradePermille,
       curve_radius_m: curveRadiusM,
+      is_tunnel: isTunnel,
       ruling_grade_permille: rulingGradePermille,
       ruling_curve_radius_m: rulingCurveRadiusM,
       starting_resist_ws: 9.0,
+      environment,
     }),
   });
-  if (!res.ok) throw new Error('Train performance analysis failed');
+  if (!res.ok) throw await parseError(res, 'Train performance analysis failed');
+  return res.json();
+}
+
+export async function runHeadwayAnalysis(
+  train: TrainConsist,
+  route: TrackRoute,
+  config: HeadwayConfig
+): Promise<HeadwayAnalysisResult> {
+  const res = await fetch(`${API_BASE}/api/headway`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      train,
+      route,
+      config,
+    }),
+  });
+  if (!res.ok) throw await parseError(res, 'Headway & capacity analysis failed');
   return res.json();
 }
 
 export async function downloadCSVReport(
   train: TrainConsist,
   route: TrackRoute,
-  coastZones: { start_m: number; end_m: number }[]
+  coastZones: { start_m: number; end_m: number }[],
+  environment: EnvironmentConfig
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/api/export/csv`, {
     method: 'POST',
@@ -74,10 +112,11 @@ export async function downloadCSVReport(
         time_step_s: 0.5,
         sample_every_steps: 2,
         coast_zones: coastZones,
+        environment,
       },
     }),
   });
-  if (!res.ok) throw new Error('CSV export failed');
+  if (!res.ok) throw await parseError(res, 'CSV export failed');
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

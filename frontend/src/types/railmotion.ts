@@ -1,5 +1,13 @@
 export type PropulsionType = 'diesel_electric' | 'electric';
 export type VehicleCategory = 'locomotive' | 'freight_wagon' | 'passenger_wagon' | 'emu';
+export type RailCondition = 'dry' | 'wet' | 'low_adhesion';
+
+export interface EnvironmentConfig {
+  rail_condition: RailCondition;
+  use_curtius_kniffler: boolean;
+  headwind_kmh: number;
+  ambient_temp_c: number;
+}
 
 export type DrivingRegime =
   | 'accel_adhesion'
@@ -40,12 +48,15 @@ export interface LocomotiveSpec {
   name: string;
   propulsion: PropulsionType;
   mass_ton: number;
+  length_m?: number;
   axles: number;
   powered_axles: number;
   engine_power_hp: number;
   transmission_eff: number;
   max_starting_te_kgf: number;
   continuous_te_kgf: number;
+  max_dynamic_brake_kgf?: number;
+  max_dynamic_brake_kw?: number;
   max_speed_kmh: number;
   adhesion_coeff_start: number;
   davis: DavisCoeffs;
@@ -58,6 +69,7 @@ export interface WagonSpec {
   name: string;
   category: VehicleCategory;
   mass_ton: number;
+  length_m?: number;
   axles: number;
   davis: DavisCoeffs;
 }
@@ -79,6 +91,8 @@ export interface TrackSegment {
   grade_permille: number;
   curve_radius_m: number;
   speed_limit_kmh: number;
+  is_tunnel?: boolean;
+  tunnel_factor?: number;
 }
 
 export interface StationStop {
@@ -87,11 +101,21 @@ export interface StationStop {
   dwell_time_s: number;
 }
 
+export interface TemporarySpeedRestriction {
+  id: string;
+  start_m: number;
+  end_m: number;
+  speed_limit_kmh: number;
+  reason?: string;
+  active: boolean;
+}
+
 export interface TrackRoute {
   id: string;
   name: string;
   segments: TrackSegment[];
   stations: StationStop[];
+  tsrs?: TemporarySpeedRestriction[];
 }
 
 export interface CoastZone {
@@ -108,9 +132,16 @@ export interface TelemetryPoint {
   accel_ms2: number;
   grade_permille: number;
   curve_radius_m: number;
+  in_tunnel?: boolean;
   tractive_effort_kgf: number;
+  adhesion_limit_kgf?: number;
+  wheel_slip_active?: boolean;
   resistance_kgf: number;
   braking_force_kgf: number;
+  dynamic_brake_kgf?: number;
+  pneumatic_brake_kgf?: number;
+  brake_temp_c?: number;
+  cum_brake_heat_mj?: number;
   regime: DrivingRegime;
   power_wheel_kw: number;
   fuel_rate_lph: number;
@@ -131,6 +162,17 @@ export interface SimulationSummary {
   regen_recovered_kwh: number;
   co2_emissions_kg: number;
   coasting_distance_pct: number;
+  train_length_m?: number;
+  total_brake_heat_mj?: number;
+  dynamic_brake_energy_mj?: number;
+  dynamic_brake_share_pct?: number;
+  max_brake_temp_c?: number;
+  brake_thermal_warning?: boolean;
+  wheel_slip_events?: number;
+  wheel_slip_distance_m?: number;
+  stalled?: boolean;
+  stall_position_m?: number;
+  stall_reason?: string;
 }
 
 export interface SimulationResult {
@@ -141,10 +183,12 @@ export interface SimulationResult {
 export interface ATPCurvePoint {
   position_m: number;
   mrsp_kmh: number;
+  indication_kmh?: number;
   permitted_kmh: number;
   warning_kmh: number;
   sbi_kmh: number;
   ebi_kmh: number;
+  ebd_kmh?: number;
 }
 
 export interface EcoOptimizationResult {
@@ -196,6 +240,7 @@ export interface RulingGradeResult {
 export interface ForceSpeedPoint {
   speed_kmh: number;
   tractive_effort_kgf: number;
+  adhesion_limit_kgf?: number;
   resistance_kgf: number;
   level_resist_kgf: number;
 }
@@ -218,14 +263,80 @@ export interface CabTelemetryFrame {
   telemetry: TelemetryPoint;
   atp_status: ATPStatus;
   atp_intervention: boolean;
+  indication_speed_kmh?: number;
   permitted_speed_kmh: number;
   warning_speed_kmh: number;
   sbi_speed_kmh: number;
   ebi_speed_kmh: number;
+  tsr_active?: boolean;
   mode: CabMode;
   active_throttle: number;
   active_brake: number;
   next_station_name: string;
   dist_to_next_station_m: number;
   finished: boolean;
+}
+
+export type SignallingSystem =
+  | 'fixed_block_3aspect'
+  | 'fixed_block_4aspect'
+  | 'etcs_level_2'
+  | 'etcs_level_3_moving';
+
+export interface HeadwayConfig {
+  block_length_m: number;
+  safety_margin_m: number;
+  utilization_target: number;
+  num_trains: number;
+  environment?: EnvironmentConfig;
+}
+
+export interface BlockingTimeBlock {
+  block_index: number;
+  start_m: number;
+  end_m: number;
+  approach_pos_m: number;
+  start_time_s: number;
+  end_time_s: number;
+  duration_s: number;
+  is_bottleneck: boolean;
+  label?: string;
+}
+
+export interface StringlinePoint {
+  time_s: number;
+  position_m: number;
+  speed_kmh: number;
+}
+
+export interface StringlineTrain {
+  train_number: number;
+  departure_time_s: number;
+  points: StringlinePoint[];
+}
+
+export interface SignallingCapacityResult {
+  system: SignallingSystem;
+  name: string;
+  effective_block_length_m: number;
+  min_headway_s: number;
+  min_headway_min: number;
+  theoretical_capacity_tph: number;
+  practical_capacity_tph: number;
+  capacity_gain_vs_3asp_pct: number;
+  bottleneck_start_m: number;
+  bottleneck_end_m: number;
+  bottleneck_reason: string;
+  blocking_stairway: BlockingTimeBlock[];
+  stringline_trains: StringlineTrain[];
+}
+
+export interface HeadwayAnalysisResult {
+  trip_time_s: number;
+  total_distance_m: number;
+  train_length_m: number;
+  utilization_used: number;
+  stalled?: boolean;
+  stall_reason?: string;
+  systems: SignallingCapacityResult[];
 }
