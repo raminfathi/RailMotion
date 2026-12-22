@@ -224,15 +224,25 @@ type RegimeString = DrivingRegime
 type CoastZone struct {
 	StartM float64 `json:"start_m"`
 	EndM   float64 `json:"end_m"`
+	Reason string  `json:"reason,omitempty"` // "approach" | "crest"
+}
+
+// LegSpeedCap سقف سرعت کروز بهینه برای یک لگ مشخص (کنترل بهینه پونترییاگین)
+type LegSpeedCap struct {
+	StartM      float64 `json:"start_m"`
+	EndM        float64 `json:"end_m"`
+	MaxSpeedKmh float64 `json:"max_speed_kmh"`
 }
 
 // SimulationConfig تنظیمات اجرای شبیه‌سازی
 type SimulationConfig struct {
-	TimeStepS         float64           `json:"time_step_s"`           // گام زمانی RK4 (پیش‌فرض 0.5 ثانیه)
-	SampleEverySteps  int               `json:"sample_every_steps"`    // ذخیره هر چند گام برای خروجی سبک‌تر
-	CoastZones        []CoastZone       `json:"coast_zones"`           // نواحی سیر آزاد (برای Eco-Driving)
-	UseEmergencyBrake bool              `json:"use_emergency_brake"`   // استفاده از ترمز اضطراری
-	Environment       EnvironmentConfig `json:"environment,omitempty"` // شرایط جوی، چسبندگی، باد و دمای محیط
+	TimeStepS         float64           `json:"time_step_s"`                   // گام زمانی RK4 (پیش‌فرض 0.5 ثانیه)
+	SampleEverySteps  int               `json:"sample_every_steps"`            // ذخیره هر چند گام برای خروجی سبک‌تر
+	CoastZones        []CoastZone       `json:"coast_zones"`                   // نواحی سیر آزاد (برای Eco-Driving)
+	CruiseSpeedCapKmh float64           `json:"cruise_speed_cap_kmh,omitempty"` // سقف سرعت کروز سراسری (اختیاری)
+	LegCruiseCaps     []LegSpeedCap     `json:"leg_cruise_caps,omitempty"`     // سقف سرعت کروز بهینه به تفکیک هر لگ
+	UseEmergencyBrake bool              `json:"use_emergency_brake"`           // استفاده از ترمز اضطراری
+	Environment       EnvironmentConfig `json:"environment,omitempty"`         // شرایط جوی، چسبندگی، باد و دمای محیط
 }
 
 // TelemetryPoint نقطه خروجی سری زمانی/مکانی شبیه‌سازی

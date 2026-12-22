@@ -145,10 +145,11 @@ func SimulateTPC(
 		activeEnv := legEnvelopes[nextStationIdx]
 		brakeCeilingMs := activeEnv.speedAt(s)
 		targetStopM := legTargets[nextStationIdx]
+		targetCruiseKmh := applyCruiseCaps(lineLimitKmh, s, cfg)
 
 		// تعیین رژیم حرکت و نیروهای اعمالی در این گام
 		regime, teKgf, brakeKgf, adhLimitKgf, wheelSlip := decideControlAction(
-			train, route, cfg, env, effTrack, s, v, lineLimitKmh, brakeCeilingMs, targetStopM, brakeBeta,
+			train, route, cfg, env, effTrack, s, v, targetCruiseKmh, brakeCeilingMs, targetStopM, brakeBeta,
 		)
 
 		// تعریف تابع شتاب dv/dt برای حلگر RK4
@@ -170,6 +171,7 @@ func SimulateTPC(
 				if train.Locomotive.MaxSpeedKmh > 0 && train.Locomotive.MaxSpeedKmh < limKmh {
 					limKmh = train.Locomotive.MaxSpeedKmh
 				}
+				limKmh = applyCruiseCaps(limKmh, pos, cfg)
 				targetMs := KmhToMs(limKmh)
 				kp := mTotalKg * 0.25
 				reqKgf := rr + kp*(targetMs-vel)
@@ -518,9 +520,13 @@ func decideControlAction(
 		return domain.RegimeServiceBrake, 0, fullBrakeKgf, adhLimitKgf, false
 	}
 
-	// ۳. ناحیه سیر آزاد (Coasting Zone برای Eco-Driving)
+	// ۳. ناحیه سیر آزاد (Coasting Zone برای Eco-Driving: Approach و Crest)
 	for _, cz := range cfg.CoastZones {
-		if s >= cz.StartM && s <= cz.EndM && v > 2.0 {
+		minCoastMs := 2.0
+		if cz.Reason == "crest" {
+			minCoastMs = 5.0 // جلوگیری از افت سرعت شدید قبل از قله
+		}
+		if s >= cz.StartM && s <= cz.EndM && v > minCoastMs {
 			// فقط اگر در سراشیبی تند (rr < 0) دقیقاً روی سرعت مجاز هستیم، اجازه نده سرعت از حد مجاز عبور کند
 			if !(v >= vLimitMs-0.05 && rr < 0) {
 				return domain.RegimeCoast, 0, 0, adhLimitKgf, false
@@ -549,6 +555,19 @@ func decideControlAction(
 		return domain.RegimeAccelAdhesion, te, 0, adh, slip
 	}
 	return domain.RegimeAccelPower, te, 0, adh, slip
+}
+
+func applyCruiseCaps(baseLimitKmh, posM float64, cfg domain.SimulationConfig) float64 {
+	lim := baseLimitKmh
+	if cfg.CruiseSpeedCapKmh > 0 && cfg.CruiseSpeedCapKmh < lim {
+		lim = cfg.CruiseSpeedCapKmh
+	}
+	for _, lc := range cfg.LegCruiseCaps {
+		if posM >= lc.StartM && posM <= lc.EndM && lc.MaxSpeedKmh > 0 && lc.MaxSpeedKmh < lim {
+			lim = lc.MaxSpeedKmh
+		}
+	}
+	return lim
 }
 
 func computeTotalCO2(train domain.TrainConsist, fuelL, netKWh float64) float64 {

@@ -25,6 +25,31 @@ type DriverInput struct {
 	EmergencyStop bool    `json:"emergency_stop"` // Driver emergency mushroom button
 }
 
+// PlanningGradientBand describes an upcoming gradient/tunnel band in the ETCS DMI Planning Area.
+type PlanningGradientBand struct {
+	StartOffsetM  float64 `json:"start_offset_m"`
+	EndOffsetM    float64 `json:"end_offset_m"`
+	GradePermille float64 `json:"grade_permille"`
+	IsTunnel      bool    `json:"is_tunnel,omitempty"`
+}
+
+// PlanningEvent describes an upcoming speed change, TSR, station stop, coasting point, or EOA.
+type PlanningEvent struct {
+	OffsetM  float64 `json:"offset_m"`
+	Type     string  `json:"type"` // "speed_drop" | "speed_rise" | "tsr_start" | "tsr_end" | "station" | "coast_start" | "eoa"
+	ValueKmh float64 `json:"value_kmh,omitempty"`
+	Label    string  `json:"label"`
+}
+
+// ETCSPlanningArea is the 4–8 km lookahead data streamed to the right-hand ETCS DMI Planning Area.
+type ETCSPlanningArea struct {
+	RangeM         float64                `json:"range_m"`
+	TargetSpeedKmh float64                `json:"target_speed_kmh"`
+	TargetDistM    float64                `json:"target_dist_m"`
+	Gradients      []PlanningGradientBand `json:"gradients"`
+	Events         []PlanningEvent        `json:"events"`
+}
+
 // CabTelemetryFrame is streamed to the frontend DMI at each simulation tick.
 type CabTelemetryFrame struct {
 	Telemetry          domain.TelemetryPoint `json:"telemetry"`
@@ -41,6 +66,7 @@ type CabTelemetryFrame struct {
 	ActiveBrake        float64               `json:"active_brake"`
 	NextStationName    string                `json:"next_station_name"`
 	DistToNextStationM float64               `json:"dist_to_next_station_m"`
+	PlanningArea       ETCSPlanningArea      `json:"planning_area"`
 	Finished           bool                  `json:"finished"`
 }
 
@@ -53,6 +79,8 @@ type CabSession struct {
 	atpCfg         ATPConfig
 	atpCurves      []ATPCurvePoint
 	coastZones     []domain.CoastZone
+	cruiseCaps     []domain.LegSpeedCap
+	planningRangeM float64
 	stations       []domain.StationStop
 	nextStationIdx int
 	input          DriverInput
@@ -96,18 +124,39 @@ func NewCabSessionWithEnv(
 	atpCfg.Environment = env
 
 	session := &CabSession{
-		train:      train,
-		route:      route,
-		env:        env,
-		atpCfg:     atpCfg,
-		coastZones: coastZones,
-		stations:   stations,
-		input:      DriverInput{Mode: CabModeManual},
-		brakeTempC: env.EffectiveAmbientTempC(),
-		atpStatus:  ATPNormal,
+		train:          train,
+		route:          route,
+		env:            env,
+		atpCfg:         atpCfg,
+		coastZones:     coastZones,
+		planningRangeM: 6000.0,
+		stations:       stations,
+		input:          DriverInput{Mode: CabModeManual},
+		brakeTempC:     env.EffectiveAmbientTempC(),
+		atpStatus:      ATPNormal,
 	}
 	session.refreshMovementAuthority()
 	return session
+}
+
+// SetEcoStrategy attaches ATO cruise speed caps and coast zones to the live cab session.
+func (c *CabSession) SetEcoStrategy(coastZones []domain.CoastZone, cruiseCaps []domain.LegSpeedCap) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.coastZones = append([]domain.CoastZone(nil), coastZones...)
+	c.cruiseCaps = append([]domain.LegSpeedCap(nil), cruiseCaps...)
+}
+
+// SetPlanningRangeM adjusts the ETCS DMI Planning Area lookahead horizon (clamped 2000–12000 m).
+func (c *CabSession) SetPlanningRangeM(rangeM float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rangeM < 2000 {
+		rangeM = 2000
+	} else if rangeM > 12000 {
+		rangeM = 12000
+	}
+	c.planningRangeM = rangeM
 }
 
 // refreshMovementAuthority updates ETCS curves up to the next unvisited station (or route end),
@@ -316,14 +365,22 @@ func (c *CabSession) Step(dtS float64) CabTelemetryFrame {
 }
 
 func (c *CabSession) computeATOCommands(permittedKmh, vKmh float64) (throttle, brake float64) {
-	// Check if currently inside an Eco-Driving coasting zone
+	// Respect Pontryagin eco cruise speed cap on the current leg
+	targetKmh := permittedKmh
+	for _, lc := range c.cruiseCaps {
+		if c.s >= lc.StartM && c.s <= lc.EndM && lc.MaxSpeedKmh > 0 && lc.MaxSpeedKmh < targetKmh {
+			targetKmh = lc.MaxSpeedKmh
+		}
+	}
+
+	// Check if currently inside an Eco-Driving coasting zone (approach or crest)
 	for _, cz := range c.coastZones {
-		if c.s >= cz.StartM && c.s <= cz.EndM && vKmh > 15.0 && vKmh <= permittedKmh-1.0 {
+		if c.s >= cz.StartM && c.s <= cz.EndM && vKmh > 15.0 && vKmh <= targetKmh-0.5 {
 			return 0, 0
 		}
 	}
 
-	errKmh := permittedKmh - vKmh
+	errKmh := targetKmh - vKmh
 	switch {
 	case errKmh < -1.5:
 		return 0, math.Min(1.0, (-errKmh)/8.0)
@@ -395,7 +452,141 @@ func (c *CabSession) buildFrame(
 		ActiveBrake:        brake,
 		NextStationName:    nextName,
 		DistToNextStationM: distNext,
+		PlanningArea:       c.buildPlanningArea(atpPt.MRSPKmh),
 		Finished:           c.finished,
+	}
+}
+
+// buildPlanningArea constructs the ETCS DMI right-hand lookahead panel (4–8 km horizon)
+// containing upcoming gradient bands, speed changes, TSRs, stations/EOA, and ATO coasting cues.
+func (c *CabSession) buildPlanningArea(currentMRSPKmh float64) ETCSPlanningArea {
+	rangeM := c.planningRangeM
+	if rangeM <= 0 {
+		rangeM = 6000.0
+	}
+	totalDist := c.route.TotalLengthM()
+	endPos := math.Min(totalDist, c.s+rangeM)
+
+	// 1. Gradient & tunnel bands over [c.s, endPos]
+	gradients := make([]PlanningGradientBand, 0, 6)
+	for _, seg := range c.route.Segments {
+		if seg.EndM <= c.s || seg.StartM >= endPos {
+			continue
+		}
+		ovStart := math.Max(c.s, seg.StartM) - c.s
+		ovEnd := math.Min(endPos, seg.EndM) - c.s
+		if ovEnd > ovStart+1.0 {
+			gradients = append(gradients, PlanningGradientBand{
+				StartOffsetM:  ovStart,
+				EndOffsetM:    ovEnd,
+				GradePermille: seg.GradePermille,
+				IsTunnel:      seg.IsTunnel,
+			})
+		}
+	}
+
+	// 2. Upcoming speed drops/rises, TSRs, stations, coasting cues, and EOA
+	events := make([]PlanningEvent, 0, 10)
+	capSpeed := func(lim float64) float64 {
+		if c.train.Locomotive.MaxSpeedKmh > 0 && c.train.Locomotive.MaxSpeedKmh < lim {
+			return c.train.Locomotive.MaxSpeedKmh
+		}
+		return lim
+	}
+
+	for i := 1; i < len(c.route.Segments); i++ {
+		prevLim := capSpeed(c.route.Segments[i-1].SpeedLimitKmh)
+		nextLim := capSpeed(c.route.Segments[i].SpeedLimitKmh)
+		pos := c.route.Segments[i].StartM
+		if pos > c.s && pos <= endPos && math.Abs(nextLim-prevLim) >= 1.0 {
+			evType := "speed_rise"
+			if nextLim < prevLim {
+				evType = "speed_drop"
+			}
+			events = append(events, PlanningEvent{
+				OffsetM:  pos - c.s,
+				Type:     evType,
+				ValueKmh: nextLim,
+				Label:    "MRSP",
+			})
+		}
+	}
+
+	for _, tsr := range c.route.TSRs {
+		if !tsr.Active || tsr.EndM <= tsr.StartM {
+			continue
+		}
+		if tsr.StartM > c.s && tsr.StartM <= endPos {
+			events = append(events, PlanningEvent{
+				OffsetM:  tsr.StartM - c.s,
+				Type:     "tsr_start",
+				ValueKmh: tsr.SpeedLimitKmh,
+				Label:    "TSR",
+			})
+		}
+		if tsr.EndM > c.s && tsr.EndM <= endPos {
+			events = append(events, PlanningEvent{
+				OffsetM: tsr.EndM - c.s,
+				Type:    "tsr_end",
+				Label:   "TSR END",
+			})
+		}
+	}
+
+	for _, cz := range c.coastZones {
+		if cz.StartM > c.s && cz.StartM <= endPos {
+			lbl := "COAST"
+			if cz.Reason == "crest" {
+				lbl = "CREST COAST"
+			}
+			events = append(events, PlanningEvent{
+				OffsetM: cz.StartM - c.s,
+				Type:    "coast_start",
+				Label:   lbl,
+			})
+		}
+	}
+
+	// Next station or EOA
+	eoaPos := totalDist
+	eoaLabel := "EOA"
+	eoaType := "eoa"
+	if c.nextStationIdx < len(c.stations) {
+		eoaPos = c.stations[c.nextStationIdx].PositionM
+		eoaLabel = c.stations[c.nextStationIdx].Name
+		eoaType = "station"
+	}
+	if eoaPos >= c.s && eoaPos <= endPos {
+		events = append(events, PlanningEvent{
+			OffsetM:  eoaPos - c.s,
+			Type:     eoaType,
+			ValueKmh: 0,
+			Label:    eoaLabel,
+		})
+	}
+
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].OffsetM < events[j].OffsetM
+	})
+
+	// Nearest restrictive target for the ETCS Target Speed / Target Distance bar
+	targetDist := math.Max(0, eoaPos-c.s)
+	targetSpeed := 0.0
+	for _, ev := range events {
+		if (ev.Type == "speed_drop" || ev.Type == "tsr_start" || ev.Type == "station" || ev.Type == "eoa") &&
+			ev.ValueKmh < currentMRSPKmh-0.5 && ev.OffsetM < targetDist {
+			targetDist = ev.OffsetM
+			targetSpeed = ev.ValueKmh
+			break
+		}
+	}
+
+	return ETCSPlanningArea{
+		RangeM:         rangeM,
+		TargetSpeedKmh: targetSpeed,
+		TargetDistM:    targetDist,
+		Gradients:      gradients,
+		Events:         events,
 	}
 }
 

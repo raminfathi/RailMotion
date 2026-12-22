@@ -25,6 +25,7 @@ import { ElevationProfile } from './components/ElevationProfile';
 import { FuelEnergyChart } from './components/FuelEnergyChart';
 import { HeadwayCapacityPanel } from './components/HeadwayCapacityPanel';
 import { LiveCabPanel } from './components/LiveCabPanel';
+import { ParetoFrontierChart } from './components/ParetoFrontierChart';
 import { SpeedDistanceChart } from './components/SpeedDistanceChart';
 import { TractionResistanceChart } from './components/TractionResistanceChart';
 import { TSRControlBar } from './components/TSRControlBar';
@@ -242,9 +243,13 @@ export default function App() {
             {opt && (
               <button
                 onClick={() =>
-                  downloadCSVReport(train, route, opt.optimal_coast_zones, environment).catch((err) =>
-                    setErrorMsg(err instanceof Error ? err.message : 'CSV export failed')
-                  )
+                  downloadCSVReport(
+                    train,
+                    route,
+                    opt.optimal_coast_zones,
+                    environment,
+                    opt.optimal_cruise_caps || []
+                  ).catch((err) => setErrorMsg(err instanceof Error ? err.message : 'CSV export failed'))
                 }
                 className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
               >
@@ -447,6 +452,7 @@ export default function App() {
             train={train}
             route={route}
             coastZones={opt?.optimal_coast_zones || []}
+            cruiseCaps={opt?.optimal_cruise_caps || []}
             environment={environment}
           />
         ) : activeTab === 'headway' ? (
@@ -660,18 +666,31 @@ export default function App() {
 
             {/* Bottom Engineering Charts */}
             {ecoData && analysis && (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <TractionResistanceChart
-                  points={analysis.force_speed_curves}
-                  balancing={analysis.balancing_speed}
-                  gradePermille={dominantSegment.grade_permille}
-                />
-                <FuelEnergyChart
-                  flatOutPoints={ecoData.optimization.flat_out.points}
-                  ecoPoints={ecoPoints}
-                  propulsion={train.locomotive.propulsion}
-                  totalLengthM={totalLen}
-                />
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  <TractionResistanceChart
+                    points={analysis.force_speed_curves}
+                    balancing={analysis.balancing_speed}
+                    gradePermille={dominantSegment.grade_permille}
+                  />
+                  <FuelEnergyChart
+                    flatOutPoints={ecoData.optimization.flat_out.points}
+                    ecoPoints={ecoPoints}
+                    propulsion={train.locomotive.propulsion}
+                    totalLengthM={totalLen}
+                  />
+                </div>
+
+                {opt?.pareto_frontier && opt.pareto_frontier.length >= 2 && (
+                  <ParetoFrontierChart
+                    pareto={opt.pareto_frontier}
+                    propulsion={train.locomotive.propulsion}
+                    activeSlackPct={timeSlackPct}
+                    coastZones={opt.optimal_coast_zones}
+                    cruiseCaps={opt.optimal_cruise_caps}
+                    onSelectSlackPct={(pct) => setTimeSlackPct(pct)}
+                  />
+                )}
               </div>
             )}
           </>

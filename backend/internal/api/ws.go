@@ -13,13 +13,15 @@ import (
 
 // CabWSMessage represents incoming WebSocket messages from the frontend cab DMI.
 type CabWSMessage struct {
-	Type        string                             `json:"type"` // "init", "input", "reset", "tsr"
-	Train       *domain.TrainConsist               `json:"train,omitempty"`
-	Route       *domain.TrackRoute                 `json:"route,omitempty"`
-	CoastZones  []domain.CoastZone                 `json:"coast_zones,omitempty"`
-	TSRs        []domain.TemporarySpeedRestriction `json:"tsrs,omitempty"`
-	Environment *domain.EnvironmentConfig          `json:"environment,omitempty"`
-	Input       *control.DriverInput               `json:"input,omitempty"`
+	Type           string                             `json:"type"` // "init", "input", "reset", "tsr", "planning_range"
+	Train          *domain.TrainConsist               `json:"train,omitempty"`
+	Route          *domain.TrackRoute                 `json:"route,omitempty"`
+	CoastZones     []domain.CoastZone                 `json:"coast_zones,omitempty"`
+	CruiseCaps     []domain.LegSpeedCap               `json:"cruise_caps,omitempty"`
+	TSRs           []domain.TemporarySpeedRestriction `json:"tsrs,omitempty"`
+	Environment    *domain.EnvironmentConfig          `json:"environment,omitempty"`
+	PlanningRangeM float64                            `json:"planning_range_m,omitempty"`
+	Input          *control.DriverInput               `json:"input,omitempty"`
 }
 
 // RegisterWebSocket configures the live cab driving WebSocket endpoint at /ws/cab.
@@ -43,7 +45,9 @@ func handleLiveCabWS(conn *websocket.Conn) {
 	currentTrain := presets.Trains[0]
 	currentRoute := presets.Routes[0]
 	var currentCoast []domain.CoastZone
+	var currentCaps []domain.LegSpeedCap
 	var currentEnv domain.EnvironmentConfig
+	currentPlanningRange := 6000.0
 	currentMode := control.CabModeManual
 	session := control.NewCabSessionWithEnv(currentTrain, currentRoute, currentCoast, currentEnv)
 
@@ -81,14 +85,22 @@ func handleLiveCabWS(conn *websocket.Conn) {
 				if msg.Environment != nil {
 					currentEnv = *msg.Environment
 				}
+				if msg.PlanningRangeM > 0 {
+					currentPlanningRange = msg.PlanningRangeM
+				}
 				currentCoast = msg.CoastZones
+				currentCaps = msg.CruiseCaps
 				session = control.NewCabSessionWithEnv(currentTrain, currentRoute, currentCoast, currentEnv)
+				session.SetEcoStrategy(currentCoast, currentCaps)
+				session.SetPlanningRangeM(currentPlanningRange)
 				if msg.Input != nil {
 					currentMode = msg.Input.Mode
 					session.SetInput(*msg.Input)
 				}
 			case "reset":
 				session = control.NewCabSessionWithEnv(currentTrain, currentRoute, currentCoast, currentEnv)
+				session.SetEcoStrategy(currentCoast, currentCaps)
+				session.SetPlanningRangeM(currentPlanningRange)
 				if msg.Input != nil {
 					currentMode = msg.Input.Mode
 					session.SetInput(*msg.Input)
@@ -103,6 +115,11 @@ func handleLiveCabWS(conn *websocket.Conn) {
 			case "tsr":
 				currentRoute.TSRs = msg.TSRs
 				session.UpdateTSRs(msg.TSRs)
+			case "planning_range":
+				if msg.PlanningRangeM > 0 {
+					currentPlanningRange = msg.PlanningRangeM
+					session.SetPlanningRangeM(currentPlanningRange)
+				}
 			}
 			sessionMu.Unlock()
 		}

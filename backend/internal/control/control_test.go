@@ -315,3 +315,110 @@ func TestUIC406HeadwayFixedBlockVsETCSMovingBlock(t *testing.T) {
 			h3, resTSR.Systems[0].MinHeadwayS)
 	}
 }
+
+func TestPontryaginMultiLegATOAndParetoKneePoint(t *testing.T) {
+	presets := domain.DefaultPresets()
+	emu := presets.Trains[3]    // High-Speed EMU
+	metro := presets.Routes[2]  // 5-stop Urban Metro corridor (multi-leg!)
+
+	res := OptimizeEcoDriving(emu, metro, EcoOptimizerConfig{
+		MaxTimeIncreasePct: 8.0,
+		TimeStepS:          0.5,
+		TripsPerYear:       730,
+	})
+
+	if res.EnergySavedPct < 8.0 {
+		t.Fatalf("expected strong multi-leg Pontryagin energy savings on 5-stop metro, got %.2f%%", res.EnergySavedPct)
+	}
+	if res.TimeAddedPct > 8.5 {
+		t.Fatalf("exceeded allowed time slack: added %.2f%%", res.TimeAddedPct)
+	}
+	// Multi-leg DP must allocate strategies across multiple legs (not starve legs 2..5!)
+	totalStrategies := len(res.OptimalCoastZones) + len(res.OptimalCruiseCaps)
+	if totalStrategies < 3 {
+		t.Fatalf("expected multi-leg strategy allocation across stops, got %d coast zones + %d cruise caps",
+			len(res.OptimalCoastZones), len(res.OptimalCruiseCaps))
+	}
+
+	// Verify Pareto Frontier structure & Knee Point detection
+	if len(res.ParetoFrontier) < 8 {
+		t.Fatalf("expected rich Pareto frontier, got %d points", len(res.ParetoFrontier))
+	}
+	if res.KneePointIndex <= 0 || res.KneePointIndex >= len(res.ParetoFrontier)-1 {
+		t.Fatalf("expected interior knee point index, got %d (len=%d)", res.KneePointIndex, len(res.ParetoFrontier))
+	}
+	if !res.ParetoFrontier[res.KneePointIndex].IsKneePoint {
+		t.Fatalf("expected ParetoFrontier[KneePointIndex].IsKneePoint to be true")
+	}
+	// Energy savings along Pareto frontier should be monotonically non-decreasing
+	for i := 1; i < len(res.ParetoFrontier); i++ {
+		if res.ParetoFrontier[i].EnergySavedPct+0.1 < res.ParetoFrontier[i-1].EnergySavedPct {
+			t.Fatalf("non-monotonic Pareto savings at idx %d: %.2f%% < %.2f%%",
+				i, res.ParetoFrontier[i].EnergySavedPct, res.ParetoFrontier[i-1].EnergySavedPct)
+		}
+	}
+}
+
+func TestCrestCoastingOnHillyRoute(t *testing.T) {
+	train := makeControlTestTrain()
+	hilly := domain.TrackRoute{
+		ID:   "hilly-crest",
+		Name: "Hilly Crest Corridor",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 12000, GradePermille: 8.0, CurveRadiusM: 1200, SpeedLimitKmh: 120},
+			{StartM: 12000, EndM: 24000, GradePermille: -12.0, CurveRadiusM: 1200, SpeedLimitKmh: 120},
+		},
+	}
+
+	res := OptimizeEcoDriving(train, hilly, EcoOptimizerConfig{
+		MaxTimeIncreasePct: 8.0,
+		TimeStepS:          0.5,
+	})
+	if res.FuelSavedPct < 10.0 {
+		t.Fatalf("expected substantial Pontryagin + crest savings on hilly route, got %.2f%%", res.FuelSavedPct)
+	}
+}
+
+func TestCabSessionPlanningAreaLookahead(t *testing.T) {
+	train := makeControlTestTrain()
+	route := domain.TrackRoute{
+		ID:   "planning-test",
+		Name: "Planning Area Corridor",
+		Segments: []domain.TrackSegment{
+			{StartM: 0, EndM: 2500, GradePermille: 10.0, SpeedLimitKmh: 140},
+			{StartM: 2500, EndM: 6000, GradePermille: -12.0, SpeedLimitKmh: 80, IsTunnel: true},
+		},
+		Stations: []domain.StationStop{
+			{Name: "Hilltop", PositionM: 5000, DwellTimeS: 45},
+		},
+		TSRs: []domain.TemporarySpeedRestriction{
+			{ID: "tsr-pa", StartM: 1500, EndM: 2000, SpeedLimitKmh: 50, Reason: "Tamping", Active: true},
+		},
+	}
+
+	session := NewCabSession(train, route, []domain.CoastZone{{StartM: 3800, EndM: 4800, Reason: "approach"}})
+	session.SetPlanningRangeM(6000)
+	frame := session.Step(0.25)
+
+	pa := frame.PlanningArea
+	if len(pa.Gradients) < 2 {
+		t.Fatalf("expected at least 2 gradient bands in Planning Area, got %d", len(pa.Gradients))
+	}
+	if pa.TargetSpeedKmh != 50.0 || pa.TargetDistM > 1600 {
+		t.Fatalf("expected nearest restrictive target to be 50 km/h TSR at ~1500m, got %.1f km/h @ %.0fm",
+			pa.TargetSpeedKmh, pa.TargetDistM)
+	}
+	hasCoast := false
+	hasStation := false
+	for _, ev := range pa.Events {
+		if ev.Type == "coast_start" {
+			hasCoast = true
+		}
+		if ev.Type == "station" {
+			hasStation = true
+		}
+	}
+	if !hasCoast || !hasStation {
+		t.Fatalf("expected coast_start and station events in Planning Area, got %+v", pa.Events)
+	}
+}

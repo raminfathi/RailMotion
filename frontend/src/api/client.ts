@@ -1,9 +1,11 @@
 import {
   AnalyzeResponse,
+  CoastZone,
   EcoOptimizeResponse,
   EnvironmentConfig,
   HeadwayAnalysisResult,
   HeadwayConfig,
+  LegSpeedCap,
   PresetCatalog,
   TrackRoute,
   TrainConsist,
@@ -99,8 +101,9 @@ export async function runHeadwayAnalysis(
 export async function downloadCSVReport(
   train: TrainConsist,
   route: TrackRoute,
-  coastZones: { start_m: number; end_m: number }[],
-  environment: EnvironmentConfig
+  coastZones: CoastZone[],
+  environment: EnvironmentConfig,
+  cruiseCaps: LegSpeedCap[] = []
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/api/export/csv`, {
     method: 'POST',
@@ -112,6 +115,7 @@ export async function downloadCSVReport(
         time_step_s: 0.5,
         sample_every_steps: 2,
         coast_zones: coastZones,
+        leg_cruise_caps: cruiseCaps,
         environment,
       },
     }),

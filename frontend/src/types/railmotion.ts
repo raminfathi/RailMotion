@@ -121,6 +121,28 @@ export interface TrackRoute {
 export interface CoastZone {
   start_m: number;
   end_m: number;
+  reason?: string;
+}
+
+export interface LegSpeedCap {
+  start_m: number;
+  end_m: number;
+  max_speed_kmh: number;
+}
+
+export interface ParetoPoint {
+  time_slack_target_pct: number;
+  time_added_s: number;
+  time_added_pct: number;
+  total_time_s: number;
+  fuel_liters: number;
+  fuel_saved_pct: number;
+  net_energy_kwh: number;
+  energy_saved_pct: number;
+  co2_saved_kg: number;
+  is_knee_point?: boolean;
+  coast_zones?: CoastZone[];
+  cruise_caps?: LegSpeedCap[];
 }
 
 export interface TelemetryPoint {
@@ -195,6 +217,9 @@ export interface EcoOptimizationResult {
   flat_out: SimulationResult;
   eco: SimulationResult;
   optimal_coast_zones: CoastZone[];
+  optimal_cruise_caps?: LegSpeedCap[];
+  pareto_frontier?: ParetoPoint[];
+  knee_point_index?: number;
   fuel_saved_liters: number;
   fuel_saved_pct: number;
   energy_saved_kwh: number;
@@ -259,6 +284,28 @@ export interface PresetCatalog {
 export type ATPStatus = 'normal' | 'overspeed' | 'warning' | 'sbi_active' | 'ebi_active';
 export type CabMode = 'manual' | 'ato';
 
+export interface PlanningGradientBand {
+  start_offset_m: number;
+  end_offset_m: number;
+  grade_permille: number;
+  is_tunnel?: boolean;
+}
+
+export interface PlanningEvent {
+  offset_m: number;
+  type: string;
+  value_kmh?: number;
+  label: string;
+}
+
+export interface ETCSPlanningArea {
+  range_m: number;
+  target_speed_kmh: number;
+  target_dist_m: number;
+  gradients: PlanningGradientBand[];
+  events: PlanningEvent[];
+}
+
 export interface CabTelemetryFrame {
   telemetry: TelemetryPoint;
   atp_status: ATPStatus;
@@ -274,6 +321,7 @@ export interface CabTelemetryFrame {
   active_brake: number;
   next_station_name: string;
   dist_to_next_station_m: number;
+  planning_area?: ETCSPlanningArea;
   finished: boolean;
 }
 
