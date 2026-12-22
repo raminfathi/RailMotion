@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/raminfathi/railmotion/internal/control"
 	"github.com/raminfathi/railmotion/internal/domain"
+	"github.com/raminfathi/railmotion/internal/storage"
 )
 
 func setupTestApp() *fiber.App {
@@ -205,5 +206,49 @@ func TestBenchmarkEndpoint(t *testing.T) {
 	}
 	if len(out.ResultA.Optimization.Eco.Points) == 0 || len(out.ResultB.Optimization.Eco.Points) == 0 {
 		t.Fatalf("expected eco telemetry points for both benchmark consists")
+	}
+}
+
+func TestScenariosCRUDEndpoints(t *testing.T) {
+	app := setupTestApp()
+	presets := domain.DefaultPresets()
+
+	// 1. Save a scenario
+	payload, _ := json.Marshal(storage.ScenarioRecord{
+		Name:         "Alborz Benchmark Run",
+		Train:        presets.Trains[0],
+		Route:        presets.Routes[1],
+		Environment:  domain.EnvironmentConfig{RailCondition: domain.RailWet, UseCurtiusKniffler: true},
+		TimeSlackPct: 6.0,
+		Summary:      domain.SimulationSummary{TotalTimeS: 2100, TotalFuelLiters: 295.4},
+	})
+	reqSave := httptest.NewRequest(http.MethodPost, "/api/scenarios", bytes.NewReader(payload))
+	reqSave.Header.Set("Content-Type", "application/json")
+	respSave, err := app.Test(reqSave, -1)
+	if err != nil || respSave.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on POST /api/scenarios, got err=%v status=%d", err, respSave.StatusCode)
+	}
+	var saved storage.ScenarioRecord
+	if err := json.NewDecoder(respSave.Body).Decode(&saved); err != nil || saved.ID == "" {
+		t.Fatalf("failed to decode saved scenario: err=%v id=%q", err, saved.ID)
+	}
+
+	// 2. List scenarios
+	reqList := httptest.NewRequest(http.MethodGet, "/api/scenarios", nil)
+	respList, err := app.Test(reqList, -1)
+	if err != nil || respList.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/scenarios, got err=%v status=%d", err, respList.StatusCode)
+	}
+	var items []storage.ScenarioRecord
+	_ = json.NewDecoder(respList.Body).Decode(&items)
+	if len(items) != 1 || items[0].Name != "Alborz Benchmark Run" {
+		t.Fatalf("expected 1 saved scenario, got %+v", items)
+	}
+
+	// 3. Delete scenario
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/scenarios/"+saved.ID, nil)
+	respDel, err := app.Test(reqDel, -1)
+	if err != nil || respDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE /api/scenarios, got err=%v status=%d", err, respDel.StatusCode)
 	}
 }

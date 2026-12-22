@@ -16,10 +16,12 @@ export const ParetoFrontierChart: React.FC<Props> = ({
   propulsion,
   activeSlackPct,
   coastZones,
-  cruiseCaps = [],
+  cruiseCaps,
   onSelectSlackPct,
 }) => {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const safeCoastZones = coastZones ?? [];
+  const safeCruiseCaps = cruiseCaps ?? [];
   if (!pareto || pareto.length < 2) return null;
 
   const isDiesel = propulsion === 'diesel_electric';
@@ -214,10 +216,10 @@ export const ParetoFrontierChart: React.FC<Props> = ({
       {/* Active Pontryagin Strategy Badges (Cruise Caps + Coasting Zones) */}
       <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-2 text-[11px]">
         <span className="font-semibold text-slate-400">ACTIVE ECO STRATEGY:</span>
-        {cruiseCaps.length === 0 && coastZones.length === 0 && (
+        {safeCruiseCaps.length === 0 && safeCoastZones.length === 0 && (
           <span className="text-slate-500">Flat-Out (No cruise cap or coasting)</span>
         )}
-        {cruiseCaps.map((cap, idx) => (
+        {safeCruiseCaps.map((cap, idx) => (
           <span
             key={`cap-${idx}`}
             className="rounded border border-cyan-800/70 bg-cyan-950/40 px-2 py-0.5 text-cyan-300"
@@ -225,7 +227,7 @@ export const ParetoFrontierChart: React.FC<Props> = ({
             Cruise Cap {(cap.start_m / 1000).toFixed(1)}–{(cap.end_m / 1000).toFixed(1)} km: ≤{cap.max_speed_kmh} km/h
           </span>
         ))}
-        {coastZones.map((cz, idx) => (
+        {safeCoastZones.map((cz, idx) => (
           <span
             key={`cz-${idx}`}
             className={`rounded border px-2 py-0.5 ${

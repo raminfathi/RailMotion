@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Bookmark,
   CloudRain,
   Download,
   Flame,
@@ -17,10 +18,13 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  deleteScenario,
   downloadCSVReport,
   fetchPresets,
+  fetchScenarios,
   runAnalyze,
   runEcoOptimize,
+  saveScenario,
 } from './api/client';
 import { ConsistBenchmarkPanel } from './components/ConsistBenchmarkPanel';
 import { ElevationProfile } from './components/ElevationProfile';
@@ -29,6 +33,7 @@ import { HeadwayCapacityPanel } from './components/HeadwayCapacityPanel';
 import { LiveCabPanel } from './components/LiveCabPanel';
 import { ParetoFrontierChart } from './components/ParetoFrontierChart';
 import { RouteBuilderPanel } from './components/RouteBuilderPanel';
+import { SavedScenariosPanel } from './components/SavedScenariosPanel';
 import { SpeedDistanceChart } from './components/SpeedDistanceChart';
 import { TractionResistanceChart } from './components/TractionResistanceChart';
 import { TSRControlBar } from './components/TSRControlBar';
@@ -38,6 +43,7 @@ import {
   EnvironmentConfig,
   PresetCatalog,
   RailCondition,
+  ScenarioRecord,
   TelemetryPoint,
   TrackRoute,
   TrainConsist,
@@ -66,6 +72,9 @@ export default function App() {
   const [showATP, setShowATP] = useState(true);
   const [showFlatOut, setShowFlatOut] = useState(true);
   const [showRouteBuilder, setShowRouteBuilder] = useState(false);
+  const [showScenarios, setShowScenarios] = useState(false);
+  const [scenarios, setScenarios] = useState<ScenarioRecord[]>([]);
+  const [savingScenario, setSavingScenario] = useState(false);
   const [hoveredTelemetry, setHoveredTelemetry] = useState<TelemetryPoint | null>(null);
   const [activeTab, setActiveTab] = useState<'tpc' | 'headway' | 'benchmark' | 'cab'>('tpc');
 
@@ -89,6 +98,11 @@ export default function App() {
       })
       .catch((err) => {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to connect to RailMotion backend');
+      });
+    fetchScenarios()
+      .then((items) => setScenarios(items))
+      .catch(() => {
+        // Non-blocking if scenarios endpoint not ready yet
       });
   }, []);
 
@@ -253,6 +267,16 @@ export default function App() {
               }`}
             >
               Live Cab Simulator
+            </button>
+            <button
+              onClick={() => setShowScenarios((v) => !v)}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs ${
+                showScenarios
+                  ? 'border-emerald-500 bg-emerald-950/60 text-emerald-300'
+                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+              }`}
+            >
+              <Bookmark className="h-3.5 w-3.5 text-emerald-400" /> Scenarios ({scenarios.length})
             </button>
             {opt && (
               <button
@@ -463,6 +487,42 @@ export default function App() {
             presetRoutes={catalog.routes}
             onApply={(updated) => setRoute(updated)}
             onClose={() => setShowRouteBuilder(false)}
+          />
+        )}
+
+        {/* Persistent SQLite Saved Scenarios Drawer */}
+        {showScenarios && ecoSum && (
+          <SavedScenariosPanel
+            scenarios={scenarios}
+            defaultName={`${train.locomotive.name.split(' ')[0]} @ ${route.name.split('(')[0].trim()} (${environment.rail_condition})`}
+            saving={savingScenario}
+            onSave={(name) => {
+              setSavingScenario(true);
+              saveScenario({
+                name,
+                train,
+                route,
+                environment,
+                time_slack_pct: timeSlackPct,
+                summary: ecoSum,
+              })
+                .then((saved) => setScenarios((prev) => [saved, ...prev]))
+                .catch((err) => setErrorMsg(err instanceof Error ? err.message : 'Failed to save scenario'))
+                .finally(() => setSavingScenario(false));
+            }}
+            onLoad={(rec) => {
+              setTrain(JSON.parse(JSON.stringify(rec.train)));
+              setRoute(JSON.parse(JSON.stringify(rec.route)));
+              setEnvironment({ ...DEFAULT_ENV, ...rec.environment });
+              setTimeSlackPct(rec.time_slack_pct || 6);
+              setShowScenarios(false);
+            }}
+            onDelete={(id) => {
+              deleteScenario(id)
+                .then(() => setScenarios((prev) => prev.filter((s) => s.id !== id)))
+                .catch((err) => setErrorMsg(err instanceof Error ? err.message : 'Failed to delete scenario'));
+            }}
+            onClose={() => setShowScenarios(false)}
           />
         )}
 
@@ -734,8 +794,8 @@ export default function App() {
                     pareto={opt.pareto_frontier}
                     propulsion={train.locomotive.propulsion}
                     activeSlackPct={timeSlackPct}
-                    coastZones={opt.optimal_coast_zones}
-                    cruiseCaps={opt.optimal_cruise_caps}
+                    coastZones={opt.optimal_coast_zones || []}
+                    cruiseCaps={opt.optimal_cruise_caps || []}
                     onSelectSlackPct={(pct) => setTimeSlackPct(pct)}
                   />
                 )}

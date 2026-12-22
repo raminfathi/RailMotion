@@ -140,6 +140,64 @@ func TestBrakingDistanceMatchesAnalyticalSlideFormula(t *testing.T) {
 	}
 }
 
+// TestExactAnalyticalBrakingIntegralVsRK4 validates our RK4 solver against the exact closed-form
+// analytical integrals for braking time and distance with full quadratic Davis resistance:
+//
+//	dv/dt = -alpha * (q0' + q1*v + q2*v^2),  Delta = 4*q2*q0' - q1^2 > 0
+//	t_exact = (2 / (alpha*sqrt(Delta))) * [atan((2*q2*v0 + q1)/sqrt(Delta)) - atan(q1/sqrt(Delta))]
+//	S_exact = (1 / (2*alpha*q2)) * ln((q2*v0^2 + q1*v0 + q0') / q0') - (q1 / (2*q2)) * t_exact
+func TestExactAnalyticalBrakingIntegralVsRK4(t *testing.T) {
+	train := makeSamplePassengerTrain()
+	v0Ms := KmhToMs(144.0) // 40 m/s
+
+	c := ComputeResistanceCoeffsMS(train, 0, 0)
+	me := train.EffectiveMassKg()
+	mKg := train.TotalMassTon() * 1000.0
+	beta := train.ServiceBrakeBeta
+
+	alpha := GravityMS2 / me
+	q0p := mKg*beta + c.Q0
+	q1 := c.Q1
+	q2 := c.Q2
+
+	delta := 4.0*q2*q0p - q1*q1
+	if delta <= 0 {
+		t.Fatalf("expected positive discriminant Delta = 4*q2*q0' - q1^2, got %.6f", delta)
+	}
+	sqrtDelta := math.Sqrt(delta)
+
+	tExact := (2.0 / (alpha * sqrtDelta)) * (math.Atan((2.0*q2*v0Ms+q1)/sqrtDelta) - math.Atan(q1/sqrtDelta))
+	sExact := (1.0/(2.0*alpha*q2))*math.Log((q2*v0Ms*v0Ms+q1*v0Ms+q0p)/q0p) - (q1/(2.0*q2))*tExact
+
+	// Numerical RK4 integration with dt = 0.05 s
+	dt := 0.05
+	st := rk4State{s: 0, v: v0Ms}
+	elapsedS := 0.0
+	for st.v > 1e-4 && elapsedS < 300.0 {
+		// Exact final fractional step interpolation if stopping inside dt
+		aNow := -alpha * (q0p + q1*st.v + q2*st.v*st.v)
+		stepDt := dt
+		if st.v+aNow*dt <= 0 {
+			stepDt = math.Min(dt, -st.v/aNow)
+		}
+		next, _ := rk4Step(st, stepDt, func(pos, vel float64) float64 {
+			return -alpha * (q0p + q1*vel + q2*vel*vel)
+		})
+		st = next
+		elapsedS += stepDt
+		if stepDt < dt {
+			break
+		}
+	}
+
+	timeErrPct := math.Abs(elapsedS-tExact) / tExact * 100.0
+	distErrPct := math.Abs(st.s-sExact) / sExact * 100.0
+	if timeErrPct > 0.05 || distErrPct > 0.05 {
+		t.Fatalf("RK4 deviated from exact analytical quadratic integral: t_rk4=%.4fs vs t_exact=%.4fs (%.4f%%), s_rk4=%.3fm vs s_exact=%.3fm (%.4f%%)",
+			elapsedS, tExact, timeErrPct, st.s, sExact, distErrPct)
+	}
+}
+
 func TestFlatOutVsEcoCoastingSavesFuel(t *testing.T) {
 	train := makeSamplePassengerTrain()
 	route := domain.TrackRoute{

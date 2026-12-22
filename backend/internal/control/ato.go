@@ -95,7 +95,13 @@ func OptimizeEcoDriving(
 
 	totalDist := route.TotalLengthM()
 	if totalDist <= 0 || flatOut.Summary.Stalled {
-		return EcoOptimizationResult{FlatOut: flatOut, Eco: flatOut}
+		return EcoOptimizationResult{
+			FlatOut:           flatOut,
+			Eco:               flatOut,
+			OptimalCoastZones: make([]domain.CoastZone, 0),
+			OptimalCruiseCaps: make([]domain.LegSpeedCap, 0),
+			ParetoFrontier:    make([]ParetoPoint, 0),
+		}
 	}
 
 	// 2. Partition route into inter-station legs and build independent per-leg Pareto frontiers
@@ -178,12 +184,16 @@ func OptimizeEcoDriving(
 	maxBudgetS := flatOut.Summary.TotalTimeS * (optCfg.MaxTimeIncreasePct / 100.0)
 	maxTotalTime := flatOut.Summary.TotalTimeS + maxBudgetS
 
-	var coastZones []domain.CoastZone
-	var cruiseCaps []domain.LegSpeedCap
+	coastZones := make([]domain.CoastZone, 0)
+	cruiseCaps := make([]domain.LegSpeedCap, 0)
 	if optCfg.MaxTimeIncreasePct > 0 {
 		chosen := solveMultiLegDP(legFrontiers, maxBudgetS)
-		coastZones = chosen.coastZones
-		cruiseCaps = chosen.cruiseCaps
+		if len(chosen.coastZones) > 0 {
+			coastZones = chosen.coastZones
+		}
+		if len(chosen.cruiseCaps) > 0 {
+			cruiseCaps = chosen.cruiseCaps
+		}
 	}
 
 	// 5. High-resolution full-route verification run
@@ -199,12 +209,12 @@ func OptimizeEcoDriving(
 	for iter := 0; iter < 6 && (eco.Summary.Stalled || eco.Summary.TotalTimeS > maxTotalTime+0.5); iter++ {
 		shrinkBudget := maxBudgetS * (0.85 - float64(iter)*0.12)
 		if shrinkBudget <= 0 {
-			coastZones = nil
-			cruiseCaps = nil
+			coastZones = make([]domain.CoastZone, 0)
+			cruiseCaps = make([]domain.LegSpeedCap, 0)
 		} else {
 			fallback := solveMultiLegDP(legFrontiers, shrinkBudget)
-			coastZones = fallback.coastZones
-			cruiseCaps = fallback.cruiseCaps
+			coastZones = append(make([]domain.CoastZone, 0), fallback.coastZones...)
+			cruiseCaps = append(make([]domain.LegSpeedCap, 0), fallback.cruiseCaps...)
 		}
 		eco = physics.SimulateTPC(train, route, domain.SimulationConfig{
 			TimeStepS:        optCfg.TimeStepS,
@@ -218,8 +228,8 @@ func OptimizeEcoDriving(
 	// Guard: never return worse energy than Flat-Out
 	if energyCostMetric(train, eco.Summary) > energyCostMetric(train, flatOut.Summary) {
 		eco = flatOut
-		coastZones = nil
-		cruiseCaps = nil
+		coastZones = make([]domain.CoastZone, 0)
+		cruiseCaps = make([]domain.LegSpeedCap, 0)
 	}
 
 	fuelSaved := math.Max(0, flatOut.Summary.TotalFuelLiters-eco.Summary.TotalFuelLiters)

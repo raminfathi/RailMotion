@@ -575,7 +575,7 @@ export const LiveCabPanel: React.FC<Props> = ({
                   min={0}
                   max={100}
                   disabled={mode === 'ato'}
-                  value={Math.round(throttle * 100)}
+                  value={Math.round((mode === 'ato' ? (frame?.active_throttle ?? 0) : throttle) * 100)}
                   onChange={(e) => sendInput('manual', Number(e.target.value) / 100, 0)}
                   className="w-full accent-cyan-400"
                 />
@@ -598,7 +598,7 @@ export const LiveCabPanel: React.FC<Props> = ({
                   min={0}
                   max={100}
                   disabled={mode === 'ato'}
-                  value={Math.round(brake * 100)}
+                  value={Math.round((mode === 'ato' ? (frame?.active_brake ?? 0) : brake) * 100)}
                   onChange={(e) => sendInput('manual', 0, Number(e.target.value) / 100)}
                   className="w-full accent-amber-400"
                 />

@@ -403,3 +403,14 @@ export interface BenchmarkResponse {
   result_a: BenchmarkEntry;
   result_b: BenchmarkEntry;
 }
+
+export interface ScenarioRecord {
+  id: string;
+  name: string;
+  created_at: string;
+  train: TrainConsist;
+  route: TrackRoute;
+  environment: EnvironmentConfig;
+  time_slack_pct: number;
+  summary: SimulationSummary;
+}

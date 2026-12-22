@@ -8,6 +8,8 @@ import {
   HeadwayConfig,
   LegSpeedCap,
   PresetCatalog,
+  ScenarioRecord,
+  SimulationSummary,
   TrackRoute,
   TrainConsist,
 } from '../types/railmotion';
@@ -155,6 +157,36 @@ export async function downloadCSVReport(
   a.download = 'railmotion_tpc_report.csv';
   a.click();
   URL.revokeObjectURL(url);
+}
+
+export async function fetchScenarios(): Promise<ScenarioRecord[]> {
+  const res = await fetch(`${API_BASE}/api/scenarios`);
+  if (!res.ok) throw await parseError(res, 'Failed to fetch saved scenarios');
+  return res.json();
+}
+
+export async function saveScenario(payload: {
+  name: string;
+  train: TrainConsist;
+  route: TrackRoute;
+  environment: EnvironmentConfig;
+  time_slack_pct: number;
+  summary: SimulationSummary;
+}): Promise<ScenarioRecord> {
+  const res = await fetch(`${API_BASE}/api/scenarios`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw await parseError(res, 'Failed to save scenario');
+  return res.json();
+}
+
+export async function deleteScenario(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/scenarios/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw await parseError(res, 'Failed to delete scenario');
 }
 
 export function getCabWebSocketURL(): string {

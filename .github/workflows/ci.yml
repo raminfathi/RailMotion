@@ -28,7 +28,9 @@ jobs:
       - name: Run Unit & Integration Tests
         run: go test -v -race -count=1 ./...
 
-      - name: Build Binary
+      - name: Build Static Binary (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
         run: go build -o bin/railmotion-server ./cmd/server
 
   frontend:

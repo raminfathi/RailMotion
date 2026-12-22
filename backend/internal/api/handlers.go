@@ -11,6 +11,7 @@ import (
 	"github.com/raminfathi/railmotion/internal/control"
 	"github.com/raminfathi/railmotion/internal/domain"
 	"github.com/raminfathi/railmotion/internal/physics"
+	"github.com/raminfathi/railmotion/internal/storage"
 )
 
 // SimulateRequest triggers TPC physics + ETCS/ATP curve generation.
@@ -104,8 +105,14 @@ type BenchmarkResponse struct {
 	ResultB BenchmarkEntry `json:"result_b"`
 }
 
-// RegisterRoutes attaches all RailMotion REST endpoints to the Fiber app.
+// RegisterRoutes attaches all RailMotion REST endpoints with an in-memory SQLite scenario store.
 func RegisterRoutes(app *fiber.App) {
+	store, _ := storage.NewSQLiteStore(":memory:")
+	RegisterRoutesWithStore(app, store)
+}
+
+// RegisterRoutesWithStore attaches all RailMotion REST endpoints backed by the given ScenarioStore.
+func RegisterRoutesWithStore(app *fiber.App, store storage.ScenarioStore) {
 	api := app.Group("/api")
 
 	api.Get("/health", handleHealth)
@@ -116,6 +123,52 @@ func RegisterRoutes(app *fiber.App) {
 	api.Post("/headway", handleHeadway)
 	api.Post("/benchmark", handleBenchmark)
 	api.Post("/export/csv", handleExportCSV)
+
+	if store != nil {
+		api.Get("/scenarios", handleListScenarios(store))
+		api.Post("/scenarios", handleSaveScenario(store))
+		api.Delete("/scenarios/:id", handleDeleteScenario(store))
+	}
+}
+
+func handleListScenarios(store storage.ScenarioStore) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		items, err := store.List()
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(items)
+	}
+}
+
+func handleSaveScenario(store storage.ScenarioStore) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		var rec storage.ScenarioRecord
+		if err := c.BodyParser(&rec); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid scenario payload"})
+		}
+		if err := validateTrainAndRoute(rec.Train, rec.Route); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		saved, err := store.Save(rec)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.Status(fiber.StatusCreated).JSON(saved)
+	}
+}
+
+func handleDeleteScenario(store storage.ScenarioStore) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		id := c.Params("id")
+		if id == "" {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "missing scenario id"})
+		}
+		if err := store.Delete(id); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.SendStatus(fiber.StatusNoContent)
+	}
 }
 
 func handleHealth(c *fiber.Ctx) error {
