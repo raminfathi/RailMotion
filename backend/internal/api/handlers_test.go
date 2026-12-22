@@ -176,3 +176,34 @@ func TestHeadwayEndpoint(t *testing.T) {
 		t.Fatalf("unexpected headway output: systems=%d", len(out.Systems))
 	}
 }
+
+func TestBenchmarkEndpoint(t *testing.T) {
+	app := setupTestApp()
+	presets := domain.DefaultPresets()
+
+	payload, _ := json.Marshal(BenchmarkRequest{
+		TrainA:              presets.Trains[0], // ER24PC + 10 coaches
+		TrainB:              presets.Trains[1], // AD43C + 14 coaches
+		Route:               presets.Routes[1], // Alborz Mountain Line
+		MaxTimeIncreasePct:  6.0,
+		RulingGradePermille: 28.0,
+		RulingCurveRadiusM:  300.0,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/benchmark", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req, -1)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/benchmark, got err=%v status=%d", err, resp.StatusCode)
+	}
+
+	var out BenchmarkResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("failed to decode benchmark response: %v", err)
+	}
+	if out.ResultA.TotalMassTon <= 0 || out.ResultB.TotalMassTon <= 0 {
+		t.Fatalf("expected positive masses in benchmark response")
+	}
+	if len(out.ResultA.Optimization.Eco.Points) == 0 || len(out.ResultB.Optimization.Eco.Points) == 0 {
+		t.Fatalf("expected eco telemetry points for both benchmark consists")
+	}
+}

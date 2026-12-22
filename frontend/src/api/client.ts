@@ -1,5 +1,6 @@
 import {
   AnalyzeResponse,
+  BenchmarkResponse,
   CoastZone,
   EcoOptimizeResponse,
   EnvironmentConfig,
@@ -95,6 +96,32 @@ export async function runHeadwayAnalysis(
     }),
   });
   if (!res.ok) throw await parseError(res, 'Headway & capacity analysis failed');
+  return res.json();
+}
+
+export async function runBenchmark(
+  trainA: TrainConsist,
+  trainB: TrainConsist,
+  route: TrackRoute,
+  maxTimeIncreasePct: number,
+  rulingGradePermille: number,
+  rulingCurveRadiusM: number,
+  environment: EnvironmentConfig
+): Promise<BenchmarkResponse> {
+  const res = await fetch(`${API_BASE}/api/benchmark`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      train_a: trainA,
+      train_b: trainB,
+      route,
+      max_time_increase_pct: maxTimeIncreasePct,
+      ruling_grade_permille: rulingGradePermille,
+      ruling_curve_radius_m: rulingCurveRadiusM,
+      environment,
+    }),
+  });
+  if (!res.ok) throw await parseError(res, 'Side-by-side consist benchmark failed');
   return res.json();
 }
 

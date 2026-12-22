@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/raminfathi/railmotion/internal/control"
@@ -75,6 +76,34 @@ type HeadwayRequest struct {
 	Config control.HeadwayConfig `json:"config"`
 }
 
+// BenchmarkRequest compares two rolling stock consists side-by-side on the same corridor.
+type BenchmarkRequest struct {
+	TrainA              domain.TrainConsist      `json:"train_a"`
+	TrainB              domain.TrainConsist      `json:"train_b"`
+	Route               domain.TrackRoute        `json:"route"`
+	MaxTimeIncreasePct  float64                  `json:"max_time_increase_pct"`
+	RulingGradePermille float64                  `json:"ruling_grade_permille"`
+	RulingCurveRadiusM  float64                  `json:"ruling_curve_radius_m"`
+	Environment         domain.EnvironmentConfig `json:"environment,omitempty"`
+}
+
+// BenchmarkEntry holds full performance, fuel/energy, and ruling-grade metrics for one consist.
+type BenchmarkEntry struct {
+	TrainName      string                        `json:"train_name"`
+	Propulsion     domain.PropulsionType         `json:"propulsion"`
+	TotalMassTon   float64                       `json:"total_mass_ton"`
+	TrainLengthM   float64                       `json:"train_length_m"`
+	Optimization   control.EcoOptimizationResult `json:"optimization"`
+	BalancingSpeed domain.BalancingSpeedResult   `json:"balancing_speed"`
+	RulingGrade    domain.RulingGradeResult      `json:"ruling_grade"`
+}
+
+// BenchmarkResponse returns concurrent side-by-side results for Train A and Train B.
+type BenchmarkResponse struct {
+	ResultA BenchmarkEntry `json:"result_a"`
+	ResultB BenchmarkEntry `json:"result_b"`
+}
+
 // RegisterRoutes attaches all RailMotion REST endpoints to the Fiber app.
 func RegisterRoutes(app *fiber.App) {
 	api := app.Group("/api")
@@ -85,6 +114,7 @@ func RegisterRoutes(app *fiber.App) {
 	api.Post("/eco-optimize", handleEcoOptimize)
 	api.Post("/analyze", handleAnalyze)
 	api.Post("/headway", handleHeadway)
+	api.Post("/benchmark", handleBenchmark)
 	api.Post("/export/csv", handleExportCSV)
 }
 
@@ -219,6 +249,83 @@ func handleHeadway(c *fiber.Ctx) error {
 
 	res := control.ComputeHeadwayCapacity(req.Train, req.Route, req.Config)
 	return c.JSON(res)
+}
+
+func handleBenchmark(c *fiber.Ctx) error {
+	var req BenchmarkRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid request payload"})
+	}
+	if err := validateTrainAndRoute(req.TrainA, req.Route); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Train A: " + err.Error()})
+	}
+	if err := validateTrainAndRoute(req.TrainB, req.Route); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Train B: " + err.Error()})
+	}
+
+	slack := req.MaxTimeIncreasePct
+	if slack <= 0 {
+		slack = 6.0
+	}
+	// Identify steepest segment on corridor for balancing-speed benchmark
+	steepSeg := req.Route.Segments[0]
+	for _, seg := range req.Route.Segments[1:] {
+		if seg.GradePermille > steepSeg.GradePermille {
+			steepSeg = seg
+		}
+	}
+	rulingGrade := req.RulingGradePermille
+	if rulingGrade == 0 {
+		rulingGrade = steepSeg.GradePermille
+	}
+	rulingCurve := req.RulingCurveRadiusM
+	if rulingCurve <= 0 {
+		if steepSeg.CurveRadiusM > 0 {
+			rulingCurve = steepSeg.CurveRadiusM
+		} else {
+			rulingCurve = 300.0
+		}
+	}
+
+	evalConsist := func(tr domain.TrainConsist) BenchmarkEntry {
+		opt := control.OptimizeEcoDriving(tr, req.Route, control.EcoOptimizerConfig{
+			MaxTimeIncreasePct: slack,
+			TimeStepS:          0.5,
+			TripsPerYear:       730,
+			Environment:        req.Environment,
+		})
+		bal := physics.SolveBalancingSpeedAdvanced(
+			tr, steepSeg.GradePermille, steepSeg.CurveRadiusM, steepSeg.IsTunnel, req.Environment,
+		)
+		rg := physics.ComputeRulingGradeLoadAdvanced(tr, rulingGrade, rulingCurve, 9.0, req.Environment)
+		return BenchmarkEntry{
+			TrainName:      tr.Name,
+			Propulsion:     tr.Locomotive.Propulsion,
+			TotalMassTon:   tr.TotalMassTon(),
+			TrainLengthM:   tr.TotalLengthM(),
+			Optimization:   opt,
+			BalancingSpeed: bal,
+			RulingGrade:    rg,
+		}
+	}
+
+	var resA, resB BenchmarkEntry
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resA = evalConsist(req.TrainA)
+	}()
+	go func() {
+		defer wg.Done()
+		resB = evalConsist(req.TrainB)
+	}()
+	wg.Wait()
+
+	return c.JSON(BenchmarkResponse{
+		ResultA: resA,
+		ResultB: resB,
+	})
 }
 
 func handleExportCSV(c *fiber.Ctx) error {

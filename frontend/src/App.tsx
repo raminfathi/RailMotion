@@ -7,6 +7,7 @@ import {
   Flame,
   Gauge,
   Pause,
+  Pencil,
   Play,
   RotateCcw,
   ShieldAlert,
@@ -21,11 +22,13 @@ import {
   runAnalyze,
   runEcoOptimize,
 } from './api/client';
+import { ConsistBenchmarkPanel } from './components/ConsistBenchmarkPanel';
 import { ElevationProfile } from './components/ElevationProfile';
 import { FuelEnergyChart } from './components/FuelEnergyChart';
 import { HeadwayCapacityPanel } from './components/HeadwayCapacityPanel';
 import { LiveCabPanel } from './components/LiveCabPanel';
 import { ParetoFrontierChart } from './components/ParetoFrontierChart';
+import { RouteBuilderPanel } from './components/RouteBuilderPanel';
 import { SpeedDistanceChart } from './components/SpeedDistanceChart';
 import { TractionResistanceChart } from './components/TractionResistanceChart';
 import { TSRControlBar } from './components/TSRControlBar';
@@ -35,6 +38,7 @@ import {
   EnvironmentConfig,
   PresetCatalog,
   RailCondition,
+  TelemetryPoint,
   TrackRoute,
   TrainConsist,
 } from './types/railmotion';
@@ -61,7 +65,9 @@ export default function App() {
   const [rulingGrade, setRulingGrade] = useState(28);
   const [showATP, setShowATP] = useState(true);
   const [showFlatOut, setShowFlatOut] = useState(true);
-  const [activeTab, setActiveTab] = useState<'tpc' | 'headway' | 'cab'>('tpc');
+  const [showRouteBuilder, setShowRouteBuilder] = useState(false);
+  const [hoveredTelemetry, setHoveredTelemetry] = useState<TelemetryPoint | null>(null);
+  const [activeTab, setActiveTab] = useState<'tpc' | 'headway' | 'benchmark' | 'cab'>('tpc');
 
   const [ecoData, setEcoData] = useState<EcoOptimizeResponse | null>(null);
   const [analysis, setAnalysis] = useState<AnalyzeResponse | null>(null);
@@ -233,6 +239,14 @@ export default function App() {
               Signalling &amp; Capacity (UIC 406)
             </button>
             <button
+              onClick={() => setActiveTab('benchmark')}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold ${
+                activeTab === 'benchmark' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'
+              }`}
+            >
+              Benchmark (A vs B)
+            </button>
+            <button
               onClick={() => setActiveTab('cab')}
               className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold ${
                 activeTab === 'cab' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'
@@ -294,9 +308,17 @@ export default function App() {
             </div>
 
             <div>
-              <label className="mb-1 block text-[11px] font-semibold text-slate-400">TRACK CORRIDOR</label>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-[11px] font-semibold text-slate-400">TRACK CORRIDOR</label>
+                <button
+                  onClick={() => setShowRouteBuilder((v) => !v)}
+                  className="flex items-center gap-1 text-[10px] font-semibold text-cyan-400 hover:text-cyan-300"
+                >
+                  <Pencil className="h-3 w-3" /> {showRouteBuilder ? 'Hide Editor' : 'Edit / Build'}
+                </button>
+              </div>
               <select
-                value={route.id}
+                value={catalog.routes.some((r) => r.id === route.id) ? route.id : '__custom__'}
                 onChange={(e) => {
                   const found = catalog.routes.find((r) => r.id === e.target.value);
                   if (found) setRoute(JSON.parse(JSON.stringify(found)));
@@ -306,6 +328,9 @@ export default function App() {
                 {catalog.routes.map((r) => (
                   <option key={r.id} value={r.id}>{r.name}</option>
                 ))}
+                {!catalog.routes.some((r) => r.id === route.id) && (
+                  <option value="__custom__">★ {route.name}</option>
+                )}
               </select>
             </div>
 
@@ -431,6 +456,16 @@ export default function App() {
           />
         </section>
 
+        {/* Interactive Custom Route & Station Builder Drawer */}
+        {showRouteBuilder && (
+          <RouteBuilderPanel
+            route={route}
+            presetRoutes={catalog.routes}
+            onApply={(updated) => setRoute(updated)}
+            onClose={() => setShowRouteBuilder(false)}
+          />
+        )}
+
         {/* Train Stall Warning Banner */}
         {ecoSum?.stalled && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-700 bg-rose-950/50 px-4 py-3 text-xs text-rose-100">
@@ -459,6 +494,14 @@ export default function App() {
           <HeadwayCapacityPanel
             train={train}
             route={route}
+            environment={environment}
+          />
+        ) : activeTab === 'benchmark' ? (
+          <ConsistBenchmarkPanel
+            presetTrains={catalog.trains}
+            route={route}
+            timeSlackPct={timeSlackPct}
+            rulingGrade={rulingGrade}
             environment={environment}
           />
         ) : (
@@ -655,6 +698,7 @@ export default function App() {
                   currentTrainSpeedKmh={currentPt?.speed_kmh || 0}
                   showATP={showATP}
                   showFlatOut={showFlatOut}
+                  onHoverPoint={setHoveredTelemetry}
                 />
                 <ElevationProfile
                   route={route}
@@ -669,15 +713,19 @@ export default function App() {
               <div className="space-y-4">
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   <TractionResistanceChart
-                    points={analysis.force_speed_curves}
-                    balancing={analysis.balancing_speed}
-                    gradePermille={dominantSegment.grade_permille}
+                    train={train}
+                    environment={environment}
+                    livePoint={hoveredTelemetry || currentPt}
+                    defaultGradePermille={dominantSegment.grade_permille}
+                    defaultCurveRadiusM={dominantSegment.curve_radius_m}
+                    defaultInTunnel={Boolean(dominantSegment.is_tunnel)}
                   />
                   <FuelEnergyChart
                     flatOutPoints={ecoData.optimization.flat_out.points}
                     ecoPoints={ecoPoints}
                     propulsion={train.locomotive.propulsion}
                     totalLengthM={totalLen}
+                    currentTrainPosM={(hoveredTelemetry || currentPt)?.position_m || 0}
                   />
                 </div>
 

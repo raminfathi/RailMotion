@@ -22,6 +22,7 @@ interface Props {
   currentTrainSpeedKmh: number;
   showATP: boolean;
   showFlatOut: boolean;
+  onHoverPoint?: (pt: TelemetryPoint | null) => void;
 }
 
 const REGIME_COLORS: Record<DrivingRegime, string> = {
@@ -47,6 +48,7 @@ export const SpeedDistanceChart: React.FC<Props> = ({
   currentTrainSpeedKmh,
   showATP,
   showFlatOut,
+  onHoverPoint,
 }) => {
   const [hoverM, setHoverM] = useState<number | null>(null);
 
@@ -147,8 +149,24 @@ export const SpeedDistanceChart: React.FC<Props> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const relX = ((e.clientX - rect.left) / rect.width) * width;
     const posM = ((relX - pad.left) / plotW) * totalLengthM;
-    if (posM >= 0 && posM <= totalLengthM) setHoverM(posM);
-    else setHoverM(null);
+    if (posM >= 0 && posM <= totalLengthM) {
+      setHoverM(posM);
+      if (onHoverPoint && ecoPoints.length > 0) {
+        let best = ecoPoints[0];
+        let bestDiff = Math.abs(best.position_m - posM);
+        for (const pt of ecoPoints) {
+          const d = Math.abs(pt.position_m - posM);
+          if (d < bestDiff) {
+            bestDiff = d;
+            best = pt;
+          }
+        }
+        onHoverPoint(best);
+      }
+    } else {
+      setHoverM(null);
+      onHoverPoint?.(null);
+    }
   };
 
   return (
@@ -177,7 +195,10 @@ export const SpeedDistanceChart: React.FC<Props> = ({
         viewBox={`0 0 ${width} ${height}`}
         className="w-full select-none"
         onMouseMove={handleMouseMove}
-        onMouseLeave={() => setHoverM(null)}
+        onMouseLeave={() => {
+          setHoverM(null);
+          onHoverPoint?.(null);
+        }}
       >
         {/* Tunnel shading */}
         {segments

@@ -388,3 +388,18 @@ export interface HeadwayAnalysisResult {
   stall_reason?: string;
   systems: SignallingCapacityResult[];
 }
+
+export interface BenchmarkEntry {
+  train_name: string;
+  propulsion: PropulsionType;
+  total_mass_ton: number;
+  train_length_m: number;
+  optimization: EcoOptimizationResult;
+  balancing_speed: BalancingSpeedResult;
+  ruling_grade: RulingGradeResult;
+}
+
+export interface BenchmarkResponse {
+  result_a: BenchmarkEntry;
+  result_b: BenchmarkEntry;
+}
